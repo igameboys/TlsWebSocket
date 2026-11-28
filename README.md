@@ -83,7 +83,10 @@ ws.Close();                 // Close(CloseStatusCode.Custom, "bye") 亦可
 - `ReadyState` / `IsOpen` / `IsSecure` / `Negotiated` / `Compression` / `DeflateServerNoContextTakeover` 只读属性
 - 超时策略可调（毫秒，`<=0` 表示不限）：
   `ConnectTimeout`（默认 10000）、`HandshakeTimeout`（10000，含 TLS 握手与等待 101）、
-  `CloseTimeout`（3000）、`ControlFrameTimeout`（2000，接收循环回 pong 时等发送锁的上限，超时丢弃该控制帧而不阻塞收包）
+  `CloseTimeout`（3000）、`ControlFrameTimeout`（2000，接收循环回 pong 时等发送锁的上限，超时丢弃该控制帧而不阻塞收包）、
+  `ReceiveTimeout` / `SendTimeout`（默认 0 不限）：单次接收/发送的超时。net472 的 `ReadAsync`/`WriteAsync` 不真正响应取消，
+  超时与 ct 取消都靠关闭 socket 打断底层阻塞，因此**一旦超时或被取消，连接即不可复用**，会以 1006 通知一次 `OnClose`，
+  接收侧抛 `TimeoutException` / `OperationCanceledException`。收发各有独立守卫，业务线程发送不会取消掉后台接收循环的超时/取消注册。
 - `SslConfiguration.ApplicationProtocols` 可调（决定 ALPN **请求**列表，默认 `http/1.1`）。注意 BouncyCastle 2.7.0 未暴露服务端实际选择的 ALPN，`Negotiated` 属性回显的是请求配置，不代表协商结果；
   `CheckCertificateRevocation` 会真正传入证书链校验（默认 `false`，即 NoCheck）；
   `EnabledSslProtocols` 仅兼容旧代码保留、已标记 `Obsolete`——TLS 版本由 BouncyCastle 协商，该属性不生效
@@ -99,8 +102,9 @@ ws.Close();                 // Close(CloseStatusCode.Custom, "bye") 亦可
 1. **发送串行化**：所有出站帧共用一个 `SemaphoreSlim`，多线程并发 `SendAsync` 不会让帧字节交错；
    序列化/掩码在锁外完成，临界区只有一次 Write+Flush。接收循环内部生成的 pong/close 用 `ControlFrameTimeout` 兜底，
    拿不到锁就丢弃该控制帧，**绝不阻塞收包线程**。
-2. **超时与释放**：连接、TLS 握手、等待 101、Close 写出都有上限（net472 上靠关闭 socket 打断阻塞调用）；
-   任一环节失败都会释放 `TlsClientProtocol` 与 `TcpClient`，重连循环不会累积句柄。
+2. **超时与释放**：连接、TLS 握手、等待 101、Close 写出都有上限，`ReceiveTimeout`/`SendTimeout` 给单次收发加上限（net472 上靠关闭 socket 打断阻塞调用）；
+   任一环节失败都会释放 `TlsClientProtocol` 与 `TcpClient`，重连循环不会累积句柄。收发的超时/取消守卫互相独立，
+   并发发送不会破坏接收循环的超时与取消语义。
 3. **解压按「消息」而非「帧」**：分片先重组再 inflate（压缩流是消息级的）；握手显式要求
    `server_no_context_takeover`；解压失败抛 `WebSocketException(InvalidData)` 并以 1007 关闭，不回退成半截数据。
 4. **握手校验**：`Sec-WebSocket-Accept` 必须等于 `Base64(SHA1(key + GUID))`，并校验 `Upgrade`/`Connection`；

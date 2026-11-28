@@ -50,6 +50,70 @@ public sealed class WebSocket : IDisposable
     private int _closeNotified;
     private int _closeIntent;
 
+    // 本地关闭的参数：必须先于关 socket 写入，供接收循环与 CloseAsync 共用同一组值。
+    // 否则接收循环写死 Normal/""，可能抢在 CloseAsync 的真实 code/reason 之前触发 OnClose。
+    private ushort _localCloseCode;
+    private string _localCloseReason = "";
+    private bool _localCloseWasClean;
+
+    // IO 超时/取消守卫：net472 的 ReadAsync/WriteAsync 不真正响应 ct，
+    // 必须靠关 socket 打断底层阻塞。收发各持一份守卫，否则并发发送会 Dispose 掉
+    // 接收侧的取消注册、并停掉接收超时计时器，让 ReceiveTimeout 在真实用法下失效。
+    // Timer 常驻、只 Change 不新建，ct 用 Register（struct，无 Task 分配），
+    // 回调状态就是守卫自身（构造时绑定 owner），热路径不引入每帧分配。
+    private readonly IoGuard _recvGuard;
+    private readonly IoGuard _sendGuard;
+
+    private sealed class IoGuard
+    {
+        private readonly WebSocket _owner;
+        private System.Threading.Timer? _timer;
+        private CancellationTokenRegistration _cancelReg;
+        private int _timedOut;
+        private int _canceled;
+
+        public IoGuard(WebSocket owner) => _owner = owner;
+
+        public void Enter(CancellationToken ct, int timeoutMs)
+        {
+            Volatile.Write(ref _timedOut, 0);
+            Volatile.Write(ref _canceled, 0);
+            if (ct.CanBeCanceled)
+                _cancelReg = ct.Register(static s =>
+                {
+                    var g = (IoGuard)s!;
+                    Volatile.Write(ref g._canceled, 1);
+                    g._owner.AbortSocket();
+                }, this);
+            if (timeoutMs > 0)
+            {
+                _timer ??= new System.Threading.Timer(static s =>
+                {
+                    var g = (IoGuard)s!;
+                    Volatile.Write(ref g._timedOut, 1);
+                    g._owner.AbortSocket();
+                }, this, System.Threading.Timeout.Infinite, System.Threading.Timeout.Infinite);
+                _timer.Change(timeoutMs, System.Threading.Timeout.Infinite);
+            }
+        }
+
+        public void Leave()
+        {
+            _cancelReg.Dispose();
+            _timer?.Change(System.Threading.Timeout.Infinite, System.Threading.Timeout.Infinite);
+        }
+
+        public bool IsCanceled(CancellationToken ct) => Volatile.Read(ref _canceled) != 0 || ct.IsCancellationRequested;
+        public bool IsTimedOut() => Volatile.Read(ref _timedOut) != 0;
+
+        public void Dispose()
+        {
+            _cancelReg.Dispose();
+            _timer?.Dispose();
+            _timer = null;
+        }
+    }
+
     /// <summary>收到/发出的帧（方向/标签/字节），给显示层挂接用。回调在收包线程上同步执行，禁止阻塞。</summary>
     public Action<string, string, byte[]>? Traffic { get; set; }
 
@@ -67,6 +131,17 @@ public sealed class WebSocket : IDisposable
 
     /// <summary>主动 CloseAsync 时等待 Close 帧写出的上限（毫秒）。</summary>
     public int CloseTimeout { get; set; } = 3_000;
+
+    /// <summary>
+    /// 单次接收的超时（毫秒），&lt;=0 表示不限。超时会关闭 socket 打断阻塞读并抛 TimeoutException。
+    /// net472 的 ReadAsync 不响应 ct，必须靠关 socket 才能真正中断，因此超时和取消走同一条打断路径。
+    /// </summary>
+    public int ReceiveTimeout { get; set; } = 0;
+
+    /// <summary>
+    /// 单次发送的超时（毫秒），&lt;=0 表示不限。超时会关闭 socket 打断阻塞写并抛 TimeoutException。
+    /// </summary>
+    public int SendTimeout { get; set; } = 0;
 
     /// <summary>
     /// 单个帧载荷的上限（字节），&lt;=0 表示不限。超出按 1009 断开。
@@ -91,6 +166,8 @@ public sealed class WebSocket : IDisposable
         if (_uri.Scheme is not ("ws" or "wss"))
             throw new ArgumentException("只支持 ws:// 或 wss://", nameof(url));
         _protocols = protocols ?? [];
+        _recvGuard = new IoGuard(this);
+        _sendGuard = new IoGuard(this);
     }
 
     // ── 属性 ──
@@ -291,6 +368,26 @@ public sealed class WebSocket : IDisposable
         try { _tls?.Dispose(); } catch { /* 忽略 */ }
         try { _tlsProtocol?.Close(); } catch { /* 忽略 */ }
         try { _tcp?.Close(); } catch { /* 忽略 */ }
+    }
+
+    /// <summary>
+    /// 一次 IO 被打断后的统一收尾：释放传输层、通知 OnClose，并抛出与原因匹配的异常。
+    /// 只有超时或取消才会调用；其他异常保持原样由调用方处理。
+    /// </summary>
+    private void ThrowIoInterrupted(bool isReceive, int timeoutMs, CancellationToken ct, IoGuard guard)
+    {
+        bool canceled = guard.IsCanceled(ct);
+        bool timedOut = !canceled && guard.IsTimedOut();
+        string what = isReceive ? "接收" : "发送";
+        if (canceled || timedOut)
+        {
+            TearDown();
+            ResetFragments();
+            NotifyClose((ushort)CloseStatusCode.Abnormal,
+                timedOut ? $"{what}超时" : $"{what}被取消", false);
+            if (timedOut) throw new TimeoutException($"{what}超时（{timeoutMs} ms），连接已关闭");
+            throw new OperationCanceledException(ct);
+        }
     }
 
     /// <summary>Sec-WebSocket-Accept = Base64(SHA1(key + GUID))，RFC 6455 §4.2.2。</summary>
@@ -609,13 +706,22 @@ public sealed class WebSocket : IDisposable
     /// 序列化与掩码在锁外完成，临界区里只剩一次 Write+Flush；
     /// dropIfBusy=true 用于接收循环内部生成的控制帧：拿不到锁就丢弃，绝不卡住收包。
     /// </summary>
-    private async Task<bool> WriteFrameAsync(WebSocketFrame frame, CancellationToken ct, bool dropIfBusy = false)
+    private async Task<bool> WriteFrameAsync(WebSocketFrame frame, CancellationToken ct, bool dropIfBusy = false, bool armGuard = true)
     {
         byte[] bytes = frame.ToArray();          // 纯计算，不触碰共享状态，放锁外可缩短临界区
 
+        // 接收循环内部的 pong/close 由 ReceiveAsync 的 IO 守卫统一管，不重复注册；
+        // CloseAsync 有自己的 CloseTimeout cts，也不叠加守卫；外部发送才启用发送守卫。
+        armGuard = armGuard && !dropIfBusy;
+        if (armGuard) _sendGuard.Enter(ct, SendTimeout);
+
         if (dropIfBusy)
         {
-            if (!await _sendLock.WaitAsync(ControlFrameTimeout, ct).ConfigureAwait(false)) return false;
+            if (!await _sendLock.WaitAsync(ControlFrameTimeout, ct).ConfigureAwait(false))
+            {
+                if (armGuard) _sendGuard.Leave();
+                return false;
+            }
         }
         else
         {
@@ -630,8 +736,14 @@ public sealed class WebSocket : IDisposable
             await s.FlushAsync(ct).ConfigureAwait(false);
             return true;
         }
+        catch (Exception) when (armGuard)
+        {
+            ThrowIoInterrupted(isReceive: false, SendTimeout, ct, _sendGuard);
+            throw;
+        }
         finally
         {
+            if (armGuard) _sendGuard.Leave();
             _sendLock.Release();
         }
     }
@@ -670,8 +782,11 @@ public sealed class WebSocket : IDisposable
     public async Task<byte[]?> ReceiveAsync(CancellationToken ct = default)
     {
         EnsureOpen();
-        while (State == WebSocketState.Open)
+        _recvGuard.Enter(ct, ReceiveTimeout);
+        try
         {
+            while (State == WebSocketState.Open)
+            {
             var (opcode, isFinal, compressed, payload) = await ReadFrameAsync(ct).ConfigureAwait(false);
 
             switch (opcode)
@@ -756,8 +871,20 @@ public sealed class WebSocket : IDisposable
                 default:
                     throw new WebSocketException(CloseStatusCode.ProtocolError, $"保留或未知的操作码：0x{(int)opcode:X}");
             }
+            }
+            return null;
         }
-        return null;
+        catch (Exception)
+        {
+            // 超时/取消会让 AbortSocket 打断底层阻塞读，这里把结果转成对应异常；
+            // 其他异常（协议错误、解压失败等）保持原样由 ReceiveLoopAsync 处理。
+            ThrowIoInterrupted(isReceive: true, ReceiveTimeout, ct, _recvGuard);
+            throw;
+        }
+        finally
+        {
+            _recvGuard.Leave();
+        }
     }
 
     /// <summary>持续接收，触发 OnMessage / OnClose，直到服务器关闭或取消。</summary>
@@ -770,8 +897,8 @@ public sealed class WebSocket : IDisposable
         }
         catch (OperationCanceledException)
         {
-            // 取消只是「停止接收」，不等于关闭连接：不动传输层、不改 _closeIntent、也不再通知，
-            // 这样同一连接之后再次进入接收循环时，故障仍会被如实上报
+            // 取消由 ReceiveAsync 内部的 IO 守卫处理（关 socket + 通知），这里只负责重抛。
+            // 注意：net472 上要打断阻塞读必须关 socket，所以取消后连接不可复用。
             throw;
         }
         catch (Exception ex)
@@ -779,10 +906,11 @@ public sealed class WebSocket : IDisposable
             if (Volatile.Read(ref _closeIntent) != 0)
             {
                 // CloseAsync/Dispose 关掉 socket 会让阻塞中的读抛异常——这是预期收尾路径，
-                // 不能报成故障，也不该把异常抛给等待接收循环的调用方（P1-8）
+                // 不能报成故障，也不该把异常抛给等待接收循环的调用方（P1-8）。
+                // 使用关闭发起方预先写入的参数，避免与 CloseAsync/Dispose 的通知竞态（H3）。
                 TearDown();
                 ResetFragments();
-                NotifyClose((ushort)CloseStatusCode.Normal, "", true);
+                NotifyClose(_localCloseCode, _localCloseReason, _localCloseWasClean);
                 return;
             }
 
@@ -868,7 +996,11 @@ public sealed class WebSocket : IDisposable
     {
         if (State == WebSocketState.Closed) return;
 
-        // 先声明「这是本地主动关闭」，接收循环随后因 socket 被关而失败时据此当作正常收尾
+        // 先写入本地关闭参数，再声明「本地主动关闭」、再关 socket：
+        // 这样接收循环随后失败时读到的是同一组 code/reason，不会用 Normal/"" 抢占 OnClose
+        _localCloseCode = (ushort)code;
+        _localCloseReason = reason;
+        _localCloseWasClean = true;
         Interlocked.Exchange(ref _closeIntent, 1);
         State = WebSocketState.Closing;
         RaiseTraffic(">>>", "CLOSE", []);
@@ -877,7 +1009,7 @@ public sealed class WebSocket : IDisposable
             // 关闭帧写出必须有时限：对端不读时不能把调用方卡死
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             if (CloseTimeout > 0) cts.CancelAfter(CloseTimeout);
-            await WriteFrameAsync(WebSocketFrame.CreateClose((ushort)code, reason), cts.Token).ConfigureAwait(false);
+            await WriteFrameAsync(WebSocketFrame.CreateClose((ushort)code, reason), cts.Token, armGuard: false).ConfigureAwait(false);
         }
         catch { /* 忽略：对端可能已经断开 */ }
         finally
@@ -885,7 +1017,7 @@ public sealed class WebSocket : IDisposable
             TearDown();     // 无论 Close 帧是否写出，TLS 流与 socket 都必须释放（P0-2）
             ResetFragments();
             // 本地关闭同样要通知订阅方，否则依赖 OnClose 做清理的调用方永远等不到（P1-8）
-            NotifyClose((ushort)code, reason, true);
+            NotifyClose(_localCloseCode, _localCloseReason, _localCloseWasClean);
         }
     }
 
@@ -901,10 +1033,15 @@ public sealed class WebSocket : IDisposable
     public void Dispose()
     {
         bool wasLive = State is WebSocketState.Open or WebSocketState.Closing;
+        _localCloseCode = (ushort)CloseStatusCode.Abnormal;
+        _localCloseReason = "连接被 Dispose 释放";
+        _localCloseWasClean = false;
         Interlocked.Exchange(ref _closeIntent, 1);
+        _recvGuard.Dispose();
+        _sendGuard.Dispose();
         TearDown();
         State = WebSocketState.Closed;
-        if (wasLive) NotifyClose((ushort)CloseStatusCode.Abnormal, "连接被 Dispose 释放", false);
+        if (wasLive) NotifyClose(_localCloseCode, _localCloseReason, _localCloseWasClean);
         // 只归还缓冲，不 Dispose MemoryStream：并发中的接收循环可能正好走到 ResetFragments，
         // 对已 Dispose 的流调用 SetLength 会抛 ObjectDisposedException（MemoryStream 本来也没有句柄要释放）
         ResetFragments();
