@@ -1,4 +1,4 @@
-using System.Security.Cryptography;
+using TlsWebSocket.Net;
 
 namespace TlsWebSocket;
 
@@ -165,7 +165,36 @@ internal sealed class WebSocketFrame
 
     private static async Task ReadExactAsync(Stream stream, byte[] buf, int count, CancellationToken ct)
     {
+        // 同步 fast path：预读缓冲命中时直接拷贝，完全避开 Task<int> 分配与 async 状态机。
+        // 只有缓冲耗尽、需要底层 IO 时才进入下面的异步循环。
+        if (stream is BufferedReadStream buffered)
+        {
+            int syncOff = 0;
+            while (syncOff < count)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (!buffered.TryRead(buf, syncOff, count - syncOff, out int sn)) break;
+                if (sn == 0) throw new IOException("读取 WebSocket 数据时连接被关闭");
+                syncOff += sn;
+            }
+            if (syncOff == count) return;
+            // 未读满：把剩余部分交给异步循环，buf 前缀已写入，off 从 syncOff 继续
+            // 用局部函数承载剩余读取，避免为「已同步完成」的分支单独分配状态机
+            await ReadRestAsync(buffered, buf, syncOff, count, ct).ConfigureAwait(false);
+            return;
+        }
+
         int off = 0;
+        while (off < count)
+        {
+            int n = await stream.ReadAsync(buf, off, count - off, ct).ConfigureAwait(false);
+            if (n == 0) throw new IOException("读取 WebSocket 数据时连接被关闭");
+            off += n;
+        }
+    }
+
+    private static async Task ReadRestAsync(Stream stream, byte[] buf, int off, int count, CancellationToken ct)
+    {
         while (off < count)
         {
             int n = await stream.ReadAsync(buf, off, count - off, ct).ConfigureAwait(false);

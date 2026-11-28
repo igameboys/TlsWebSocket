@@ -26,28 +26,38 @@ internal sealed class BufferedReadStream : Stream
         _prefix = prefix != null && prefix.Length > 0 ? prefix : null;
     }
 
+    /// <summary>
+    /// 同步 try-read：仅当 prefix 或主缓冲已有数据时就地拷贝并返回 true，
+    /// 调用方据此完全绕开 Task 分配与 async 状态机。缓冲耗尽返回 false，由调用方走异步路径。
+    /// 单消费者模型下无并发，拷贝前不做参数校验（由调用方的 Read/ReadAsync 保证）。
+    /// </summary>
+    internal bool TryRead(byte[] buffer, int offset, int count, out int read)
+    {
+        if (_prefix != null && _prefixPos < _prefix.Length)
+        {
+            read = Math.Min(count, _prefix.Length - _prefixPos);
+            Buffer.BlockCopy(_prefix, _prefixPos, buffer, offset, read);
+            _prefixPos += read;
+            return true;
+        }
+        int available = _end - _pos;
+        if (available > 0)
+        {
+            read = Math.Min(count, available);
+            Buffer.BlockCopy(_buffer, _pos, buffer, offset, read);
+            _pos += read;
+            return true;
+        }
+        read = 0;
+        return false;
+    }
+
     public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct)
     {
         if (ct.IsCancellationRequested) return Task.FromCanceled<int>(ct);
 
-        // 优先吐出握手粘连字节（与主缓冲同样零 IO）
-        if (_prefix != null && _prefixPos < _prefix.Length)
-        {
-            int p = Math.Min(count, _prefix.Length - _prefixPos);
-            Buffer.BlockCopy(_prefix, _prefixPos, buffer, offset, p);
-            _prefixPos += p;
-            return Task.FromResult(p);
-        }
-
-        // 缓冲命中：纯内存拷贝，同步完成任务，零底层 IO、零状态机分配
-        int available = _end - _pos;
-        if (available > 0)
-        {
-            int n = Math.Min(count, available);
-            Buffer.BlockCopy(_buffer, _pos, buffer, offset, n);
-            _pos += n;
-            return Task.FromResult(n);
-        }
+        // 同步 fast path：命中时零 IO、零 Task 分配
+        if (TryRead(buffer, offset, count, out int n)) return Task.FromResult(n);
 
         // 缓冲为空且请求达到 1/4 缓冲容量：直通底层。
         // 阈值取 1/4 而非全额：大消息预读收益有限（16KB 只能装 4 帧），
@@ -74,22 +84,7 @@ internal sealed class BufferedReadStream : Stream
     // 同步 Read 走同样逻辑，供非异步路径使用（当前热路径只用 ReadAsync）
     public override int Read(byte[] buffer, int offset, int count)
     {
-        if (_prefix != null && _prefixPos < _prefix.Length)
-        {
-            int p = Math.Min(count, _prefix.Length - _prefixPos);
-            Buffer.BlockCopy(_prefix, _prefixPos, buffer, offset, p);
-            _prefixPos += p;
-            return p;
-        }
-
-        int available = _end - _pos;
-        if (available > 0)
-        {
-            int n = Math.Min(count, available);
-            Buffer.BlockCopy(_buffer, _pos, buffer, offset, n);
-            _pos += n;
-            return n;
-        }
+        if (TryRead(buffer, offset, count, out int n)) return n;
         if (count >= _buffer.Length / 4)
             return _inner.Read(buffer, offset, count);
         int filled = _inner.Read(_buffer, 0, _buffer.Length);
