@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net472</TargetFramework>
+    <AssemblyName>TlsWebSocket</AssemblyName>
+    <RootNamespace>TlsWebSocket</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
+    <GeneratePackageOnBuild>False</GeneratePackageOnBuild>
+
+    <!-- NuGet 包元数据 -->
+    <PackageId>TlsWebSocket</PackageId>
+    <Version>1.0.1</Version>
+    <Authors>Wujindong</Authors>
+    <Title>TlsWebSocket - ALPN WebSocket Client for .NET Framework 4.7.2</Title>
+    <Description>精简的 WebSocket 客户端类库，结构仿照 websocket-sharp。传输层使用 TcpClient + BouncyCastle TLS 并显式协商 ALPN=http/1.1，解决 .NET Framework 4.7.2 上 ClientWebSocket / SslStream 因缺少 ALPN 被 Cloudflare 403 的问题。支持 permessage-deflate 压缩、同步/异步 API、证书链校验。</Description>
+    <PackageTags>websocket;tls;alpn;bouncycastle;net472;cloudflare;client</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+
+    <!-- 符号包：发布到 nuget.org 时一同推送，便于调试 -->
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+  </PropertyGroup>
+
+  <!-- .NET Framework 4.7.2 的 SslStream 没有 ALPN API，用 BouncyCastle 的 TLS 实现来协商 http/1.1 -->
+  <ItemGroup>
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
+  </ItemGroup>
+  <!-- 显式将 README.md 打包到包根，供 PackageReadmeFile 引用 -->
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+</Project>

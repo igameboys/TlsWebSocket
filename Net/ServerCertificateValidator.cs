@@ -1,0 +1,198 @@
+using System.Net;
+using System.Security.Cryptography.X509Certificates;
+using Org.BouncyCastle.Tls;
+
+namespace TlsWebSocket.Net;
+
+/// <summary>
+/// 服务端证书校验（P0-4）。替换原来「只验 list[0] + GetNameInfo 单条 SAN」的做法：
+/// <list type="bullet">
+/// <item>服务端下发的中间证书全部进 ExtraStore，否则需要中间证书的站点会被误判为不可信；</item>
+/// <item>主机名按 SAN 里**每一条** dNSName / iPAddress 比对，通配符只允许匹配一个 label；</item>
+/// <item>无 SAN 时才回退到 CN（RFC 6125）。</item>
+/// </list>
+/// BouncyCastle 的 TLS 层只给出证书 DER，这里自己解一次 SAN 扩展，避免依赖 .NET 版本差异。
+/// </summary>
+internal static class ServerCertificateValidator
+{
+    private const string SanOid = "2.5.29.17";
+    private const byte TagSequence = 0x30;
+    private const byte TagDnsName = 0x82;      // GeneralName [2] dNSName (IA5String)
+    private const byte TagIpAddress = 0x87;    // GeneralName [7] iPAddress (OCTET STRING)
+
+    /// <summary>校验整条证书链与主机名；失败抛 TlsFatalAlert 让握手终止。</summary>
+    internal static void Validate(byte[][] chainDer, string host, bool checkRevocation)
+    {
+        if (chainDer == null || chainDer.Length == 0)
+            throw new TlsFatalAlert(AlertCodes.BadCertificate);
+
+        var certs = new List<X509Certificate2>(chainDer.Length);
+        try
+        {
+            for (int i = 0; i < chainDer.Length; i++)
+            {
+                if (chainDer[i] == null || chainDer[i].Length == 0)
+                    throw new TlsFatalAlert(AlertCodes.BadCertificate);
+                certs.Add(new X509Certificate2(chainDer[i]));
+            }
+
+            X509Certificate2 leaf = certs[0];
+
+            // 1) 主机名（先做，最便宜的失败路径）
+            if (!MatchesHostname(leaf, host))
+                throw new TlsFatalAlert(AlertCodes.BadCertificate);
+
+            // 2) 证书链：叶子 + 服务端下发的中间证书
+            using var chain = new X509Chain();
+            chain.ChainPolicy.RevocationMode = checkRevocation
+                ? X509RevocationMode.Online
+                : X509RevocationMode.NoCheck;
+            for (int i = 1; i < certs.Count; i++)
+                chain.ChainPolicy.ExtraStore.Add(certs[i]);
+
+            if (!chain.Build(leaf))
+                throw new TlsFatalAlert(AlertCodes.UnknownCa);
+        }
+        finally
+        {
+            foreach (X509Certificate2 c in certs) c.Dispose();
+        }
+    }
+
+    // ── 主机名 ──
+
+    private static bool MatchesHostname(X509Certificate2 leaf, string host)
+    {
+        if (string.IsNullOrEmpty(host)) return false;
+
+        if (IPAddress.TryParse(host, out IPAddress? ip))
+            return MatchesIp(ReadSan(leaf).Ips, ip);
+
+        var (dnsNames, _) = ReadSan(leaf);
+        if (dnsNames.Count > 0)
+        {
+            foreach (string pattern in dnsNames)
+                if (MatchesDnsPattern(pattern, host)) return true;
+            return false;
+        }
+
+        // 完全没有 SAN 时才允许用 CN（RFC 6125 §6.4.4）
+        string cn = leaf.GetNameInfo(X509NameType.SimpleName, false) ?? "";
+        return cn.Length > 0 && MatchesDnsPattern(cn, host);
+    }
+
+    /// <summary>RFC 6125 风格匹配：通配符只允许出现在最左 label，且只能匹配一级。</summary>
+    private static bool MatchesDnsPattern(string pattern, string host)
+    {
+        if (pattern.Length == 0 || host.Length == 0) return false;
+
+        if (pattern[0] != '*')
+            return pattern.Equals(host, StringComparison.OrdinalIgnoreCase);
+
+        // "*.example.com"：必须以 "*." 开头，且星号后面不能再出现通配符
+        if (pattern.Length < 3 || pattern[1] != '.' || pattern.IndexOf('*', 1) >= 0) return false;
+
+        string suffix = pattern.Substring(1);            // ".example.com"
+        if (host.Length <= suffix.Length) return false;  // 裸域 example.com 不能匹配 *.example.com
+        if (!host.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)) return false;
+
+        string label = host.Substring(0, host.Length - suffix.Length);
+        return label.Length > 0 && label.IndexOf('.') < 0;   // 只匹配单个 label
+    }
+
+    private static bool MatchesIp(List<byte[]> sanIps, IPAddress ip)
+    {
+        byte[] expected = ip.GetAddressBytes();
+        foreach (byte[] raw in sanIps)
+        {
+            if (raw.Length == expected.Length && SequenceEqual(raw, expected)) return true;
+
+            // IPv4-mapped IPv6（::ffff:1.2.3.4）与纯 IPv4 视为相同
+            if (raw.Length == 16 && expected.Length == 4 &&
+                raw[10] == 0xFF && raw[11] == 0xFF && SequenceEqual(raw, 12, expected, 0, 4)) return true;
+            if (raw.Length == 4 && expected.Length == 16 && ip.IsIPv4MappedToIPv6 &&
+                SequenceEqual(raw, 0, expected, 12, 4)) return true;
+        }
+        return false;
+    }
+
+    private static bool SequenceEqual(byte[] a, byte[] b)
+        => SequenceEqual(a, 0, b, 0, b.Length);
+
+    private static bool SequenceEqual(byte[] a, int aOff, byte[] b, int bOff, int len)
+    {
+        if (aOff + len > a.Length || bOff + len > b.Length) return false;
+        for (int i = 0; i < len; i++)
+            if (a[aOff + i] != b[bOff + i]) return false;
+        return true;
+    }
+
+    // ── SAN 扩展解析 ──
+
+    /// <summary>读 subjectAltName 扩展，返回 dNSName 列表与 iPAddress 列表。解析失败按空处理（宁严不宽）。</summary>
+    private static (List<string> Dns, List<byte[]> Ips) ReadSan(X509Certificate2 cert)
+    {
+        var dns = new List<string>();
+        var ips = new List<byte[]>();
+
+        foreach (X509Extension ext in cert.Extensions)
+        {
+            if (ext.Oid?.Value != SanOid) continue;
+
+            byte[] der = ext.RawData;      // 已是 extension value 的 DER（SEQUENCE OF GeneralName）
+            int pos = 0;
+            if (!TryReadHeader(der, ref pos, out byte tag, out int seqLen) || tag != TagSequence) break;
+
+            int end = pos + seqLen;
+            if (end > der.Length || end < pos) end = der.Length;
+
+            while (pos < end)
+            {
+                if (!TryReadHeader(der, ref pos, out byte t, out int len)) break;
+                if (len < 0 || pos + len > der.Length) break;
+
+                if (t == TagDnsName)
+                {
+                    dns.Add(Encoding.ASCII.GetString(der, pos, len));
+                }
+                else if (t == TagIpAddress && (len == 4 || len == 16))
+                {
+                    byte[] raw = new byte[len];
+                    Buffer.BlockCopy(der, pos, raw, 0, len);
+                    ips.Add(raw);
+                }
+                pos += len;
+            }
+            break;      // 只应有一个 SAN 扩展
+        }
+
+        return (dns, ips);
+    }
+
+    /// <summary>读一个 DER TLV 头（不支持不定长，够用于 SAN）。</summary>
+    private static bool TryReadHeader(byte[] der, ref int pos, out byte tag, out int len)
+    {
+        tag = 0;
+        len = 0;
+        if (pos + 2 > der.Length) return false;
+
+        tag = der[pos++];
+        byte b = der[pos++];
+
+        if (b < 0x80)
+        {
+            len = b;
+            return true;
+        }
+
+        int n = b & 0x7F;
+        if (n == 0 || n > 4 || pos + n > der.Length) return false;
+
+        long v = 0;
+        for (int i = 0; i < n; i++) v = (v << 8) | der[pos++];
+        if (v > int.MaxValue) return false;
+
+        len = (int)v;
+        return true;
+    }
+}
