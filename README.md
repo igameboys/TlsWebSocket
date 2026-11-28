@@ -77,8 +77,14 @@ ws.Close();                 // Close(CloseStatusCode.Custom, "bye") 亦可
 因此不会在 UI 线程上死锁；异常直接抛出（不包 `AggregateException`），超时和取消语义与异步版本一致。
 
 注意：`Receive()` / `ReceiveLoop()` 会独占当前线程读取，禁止在 `OnMessage` / `Traffic` 等接收线程回调里调用——
-回调不返回，接收循环就无法继续读下一帧，会自我卡死。需要边收边处理时请使用 `ReceiveLoopAsync()` 或把同步循环放到独立后台线程。
-库刻意不做运行时重入检测：那需要在每条消息的热路径上维护线程本地标志，会拖慢接收速度，因此该约束由调用方遵守。
+回调不返回，接收循环就无法继续读下一帧。需要边收边处理时请使用 `ReceiveLoopAsync()` 或把同步循环放到独立后台线程。
+接收状态机由一把内部锁串行化：允许多个调用方并发 `ReceiveAsync`/`ReceiveLoopAsync`，消息不会被交错拆坏
+（同一时刻只有一个接收者持有分片/解压状态）；但在 `OnMessage` 回调里同步调 `Receive()` 仍会因重入同一把锁而卡住，务必避免。
+
+并发约定：
+- **发送**：任意线程可并发 `SendAsync`，帧字节由内部锁串行化；`SendTimeout` 只覆盖真正的写 IO，排队等锁不计入超时。
+- **接收**：任意线程可并发 `ReceiveAsync`/`ReceiveLoopAsync`，内部锁保证每条消息完整交付给一个接收者。
+- **关闭**：`CloseAsync`/`Dispose` 可与收发并发，分片缓冲的清理受独立锁保护；`OnClose` 恰好触发一次。
 
 - `ReadyState` / `IsOpen` / `IsSecure` / `Negotiated` / `Compression` / `DeflateServerNoContextTakeover` 只读属性
 - 超时策略可调（毫秒，`<=0` 表示不限）：

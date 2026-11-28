@@ -1,7 +1,7 @@
+using Org.BouncyCastle.Tls;
 using System.IO.Compression;
 using System.Net.Sockets;
 using System.Security.Cryptography;
-using Org.BouncyCastle.Tls;
 using TlsWebSocket.Net;
 
 namespace TlsWebSocket;
@@ -45,6 +45,11 @@ public sealed class WebSocket : IDisposable
     // TLS 记录层直接损坏（P0-1）。单写者语义下这把锁没有竞争，接收侧不受影响。
     private readonly SemaphoreSlim _sendLock = new(1, 1);
 
+    // 接收独占锁：分片重组缓冲、解压中转缓冲、帧头 scratch 都是「单接收者独占」的可复用状态
+    // （并发两个 ReceiveAsync/ReceiveLoopAsync 会互相踩踏，产出拼接错误的消息）。
+    // 用锁把整个接收状态机串行化，而不是加运行时重入检测：既根除数据损坏，又保持单接收路径的语义不变。
+    private readonly SemaphoreSlim _receiveLock = new(1, 1);
+
     // 关闭通知的单一出口：_closeNotified 保证 OnClose 只触发一次，
     // _closeIntent 标记「本地主动关闭」，接收循环据此把随之而来的读失败当成正常收尾（P1-8）
     private int _closeNotified;
@@ -66,48 +71,76 @@ public sealed class WebSocket : IDisposable
 
     private sealed class IoGuard
     {
+        // 每次 Enter 一个轻量状态对象：Timer 回调校验它是否仍是当前状态。
+        // Leave 会置 _state=null，使在途/已排队的回调 no-op，杜绝「IO 已成功却因边界超时被误关连接」。
+        // 默认无超时且 ct 不可取消时仍走零分配路径（不 new 状态对象）。
+        private sealed class GuardState
+        {
+            public int Canceled;
+            public int TimedOut;
+        }
+
         private readonly WebSocket _owner;
         private System.Threading.Timer? _timer;
         private CancellationTokenRegistration _cancelReg;
-        private int _timedOut;
-        private int _canceled;
+        private GuardState? _state;
 
         public IoGuard(WebSocket owner) => _owner = owner;
 
         public void Enter(CancellationToken ct, int timeoutMs)
         {
-            Volatile.Write(ref _timedOut, 0);
-            Volatile.Write(ref _canceled, 0);
+            if (!ct.CanBeCanceled && timeoutMs <= 0) { _state = null; return; }
+
+            var state = new GuardState();
+            Volatile.Write(ref _state, state);
             if (ct.CanBeCanceled)
                 _cancelReg = ct.Register(static s =>
                 {
-                    var g = (IoGuard)s!;
-                    Volatile.Write(ref g._canceled, 1);
-                    g._owner.AbortSocket();
-                }, this);
+                    var (g, st) = ((IoGuard, GuardState))s!;
+                    if (ReferenceEquals(Volatile.Read(ref g._state), st))
+                    {
+                        Volatile.Write(ref st.Canceled, 1);
+                        g._owner.AbortSocket();
+                    }
+                }, (this, state));
             if (timeoutMs > 0)
             {
                 _timer ??= new System.Threading.Timer(static s =>
                 {
-                    var g = (IoGuard)s!;
-                    Volatile.Write(ref g._timedOut, 1);
-                    g._owner.AbortSocket();
-                }, this, System.Threading.Timeout.Infinite, System.Threading.Timeout.Infinite);
+                    var (g, st) = ((IoGuard, GuardState))s!;
+                    if (ReferenceEquals(Volatile.Read(ref g._state), st))
+                    {
+                        Volatile.Write(ref st.TimedOut, 1);
+                        g._owner.AbortSocket();
+                    }
+                }, (this, state), System.Threading.Timeout.Infinite, System.Threading.Timeout.Infinite);
                 _timer.Change(timeoutMs, System.Threading.Timeout.Infinite);
             }
         }
 
         public void Leave()
         {
+            // 先让状态失效（在途回调随即 no-op），再注销注册、停表。
+            Volatile.Write(ref _state, null);
             _cancelReg.Dispose();
             _timer?.Change(System.Threading.Timeout.Infinite, System.Threading.Timeout.Infinite);
         }
 
-        public bool IsCanceled(CancellationToken ct) => Volatile.Read(ref _canceled) != 0 || ct.IsCancellationRequested;
-        public bool IsTimedOut() => Volatile.Read(ref _timedOut) != 0;
+        public bool IsCanceled(CancellationToken ct)
+        {
+            var st = Volatile.Read(ref _state);
+            return ct.IsCancellationRequested || (st != null && Volatile.Read(ref st.Canceled) != 0);
+        }
+
+        public bool IsTimedOut()
+        {
+            var st = Volatile.Read(ref _state);
+            return st != null && Volatile.Read(ref st.TimedOut) != 0;
+        }
 
         public void Dispose()
         {
+            Volatile.Write(ref _state, null);
             _cancelReg.Dispose();
             _timer?.Dispose();
             _timer = null;
@@ -713,15 +746,11 @@ public sealed class WebSocket : IDisposable
         // 接收循环内部的 pong/close 由 ReceiveAsync 的 IO 守卫统一管，不重复注册；
         // CloseAsync 有自己的 CloseTimeout cts，也不叠加守卫；外部发送才启用发送守卫。
         armGuard = armGuard && !dropIfBusy;
-        if (armGuard) _sendGuard.Enter(ct, SendTimeout);
 
         if (dropIfBusy)
         {
             if (!await _sendLock.WaitAsync(ControlFrameTimeout, ct).ConfigureAwait(false))
-            {
-                if (armGuard) _sendGuard.Leave();
                 return false;
-            }
         }
         else
         {
@@ -730,45 +759,102 @@ public sealed class WebSocket : IDisposable
 
         try
         {
-            // 拿到锁后再取流：等待期间可能已被 CloseAsync/Dispose 释放（P0-2）
-            var s = _tls ?? throw new InvalidOperationException("连接已关闭");
-            await s.WriteAsync(bytes, 0, bytes.Length, ct).ConfigureAwait(false);
-            await s.FlushAsync(ct).ConfigureAwait(false);
-            return true;
-        }
-        catch (Exception) when (armGuard)
-        {
-            ThrowIoInterrupted(isReceive: false, SendTimeout, ct, _sendGuard);
-            throw;
+            // 守卫必须在拿到锁之后才启动：SendTimeout 只覆盖真正的写 IO。
+            // 若放在等锁之前，并发发送的排队时间会被算进超时，排队线程超时后
+            // 触发 AbortSocket 会切断整条连接（含正在写的大帧）。
+            if (armGuard) _sendGuard.Enter(ct, SendTimeout);
+            try
+            {
+                // 拿到锁后再取流：等待期间可能已被 CloseAsync/Dispose 释放（P0-2）
+                var s = _tls ?? throw new InvalidOperationException("连接已关闭");
+                await s.WriteAsync(bytes, 0, bytes.Length, ct).ConfigureAwait(false);
+                await s.FlushAsync(ct).ConfigureAwait(false);
+                return true;
+            }
+            catch (Exception) when (armGuard)
+            {
+                ThrowIoInterrupted(isReceive: false, SendTimeout, ct, _sendGuard);
+                throw;
+            }
+            finally
+            {
+                if (armGuard) _sendGuard.Leave();
+            }
         }
         finally
         {
-            if (armGuard) _sendGuard.Leave();
             _sendLock.Release();
         }
     }
 
     // ── 接收 ──
-    // 分片重组缓冲：跨消息复用（SetLength(0) 保留容量），不随每帧重新分配
+    // 分片重组缓冲：跨消息复用（SetLength(0) 保留容量），不随每帧重新分配。
+    // 用可重入的 Monitor 保护：接收线程在 _receiveLock 内调用这些方法，
+    // CloseAsync/Dispose/发送失败路径则可能并发清理，必须串行化对 MemoryStream 的访问。
+    private readonly object _fragmentsLock = new();
     private readonly MemoryStream _fragments = new();
     private bool _fragmentsCompressed;
     private bool _fragmentsText;
     private bool _fragmenting;   // 是否处于一条未完成的分片消息中（P1-3）
 
+    private bool HasFragment()
+    {
+        lock (_fragmentsLock) return _fragmenting;
+    }
+
+    /// <summary>开始一条分片消息：重置缓冲并记录本条消息的属性。</summary>
+    private void BeginFragment(bool compressed, bool isText, byte[] payload)
+    {
+        lock (_fragmentsLock)
+        {
+            _fragments.SetLength(0);
+            _fragmentsCompressed = compressed;
+            _fragmentsText = isText;
+            _fragmenting = true;
+            AppendFragmentCore(payload);
+        }
+    }
+
     /// <summary>写入分片并检查消息总长上限；违约抛 1009 而不是把内存攒爆（P1-6）。</summary>
     private void AppendFragment(byte[] payload)
     {
+        lock (_fragmentsLock) AppendFragmentCore(payload);
+    }
+
+    private void AppendFragmentCore(byte[] payload)
+    {
         if (MaxMessageLength > 0 && _fragments.Length + payload.Length > MaxMessageLength)
         {
-            ResetFragments();      // 丢掉半条消息，别把超限缓冲留在对象上
+            ResetFragmentsCore();     // 丢掉半条消息，别把超限缓冲留在对象上
             throw new WebSocketException(CloseStatusCode.TooBig,
                 $"分片消息总长超过上限 {MaxMessageLength} 字节");
         }
         _fragments.Write(payload, 0, payload.Length);
     }
 
-    /// <summary>丢弃未完成的分片，并在缓冲异常膨胀后归还内存（只在接收线程/关闭后调用）。</summary>
+    /// <summary>结束一条分片消息：返回重组（必要时解压）后的完整消息，并重置分片状态。</summary>
+    private byte[] EndFragment(out bool isText)
+    {
+        lock (_fragmentsLock)
+        {
+            int len = (int)_fragments.Length;
+            // 压缩分片：把当前缓冲直接作为视图喂给解压器，省掉一次 ToArray 拷贝
+            byte[] whole = _fragmentsCompressed
+                ? Inflate(_fragments.GetBuffer(), len)
+                : _fragments.ToArray();
+            isText = _fragmentsText;
+            ResetFragmentsCore();
+            return whole;
+        }
+    }
+
+    /// <summary>丢弃未完成的分片，并在缓冲异常膨胀后归还内存。</summary>
     private void ResetFragments()
+    {
+        lock (_fragmentsLock) ResetFragmentsCore();
+    }
+
+    private void ResetFragmentsCore()
     {
         _fragments.SetLength(0);
         _fragmenting = false;
@@ -782,6 +868,11 @@ public sealed class WebSocket : IDisposable
     public async Task<byte[]?> ReceiveAsync(CancellationToken ct = default)
     {
         EnsureOpen();
+        // 整个接收状态机串行化：帧头 scratch、解压中转缓冲、分片重组缓冲都是可复用的独占状态，
+        // 并发两个 ReceiveAsync/ReceiveLoopAsync 会互相踩踏。锁内全程不调用用户回调以外的阻塞操作。
+        await _receiveLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
         _recvGuard.Enter(ct, ReceiveTimeout);
         try
         {
@@ -794,7 +885,7 @@ public sealed class WebSocket : IDisposable
                 case Opcode.Text:
                 case Opcode.Binary:
                     // 新的数据帧意味着上一条分片消息被中止，按协议错误处理（P1-3）
-                    if (_fragmenting)
+                    if (HasFragment())
                         throw new WebSocketException(CloseStatusCode.ProtocolError, "新的数据帧打断了未完成的分片消息");
                     if (isFinal)
                     {
@@ -806,28 +897,18 @@ public sealed class WebSocket : IDisposable
                     }
                     // 压缩上下文按「消息」生效：首帧的 rsv1 只代表整条消息压缩，
                     // 必须整条重组后再解压，不能逐帧解（P0-5）
-                    _fragments.SetLength(0);
-                    _fragmentsCompressed = compressed;
-                    _fragmentsText = opcode == Opcode.Text;
-                    _fragmenting = true;
-                    AppendFragment(payload);
+                    BeginFragment(compressed, opcode == Opcode.Text, payload);
                     break;
 
                 case Opcode.Cont:
-                    if (!_fragmenting)
+                    if (!HasFragment())
                         throw new WebSocketException(CloseStatusCode.ProtocolError, "收到续帧但没有起始的分片消息");
                     AppendFragment(payload);
                     if (isFinal)
                     {
-                        int len = (int)_fragments.Length;
-                        // 压缩分片：把当前缓冲直接作为视图喂给解压器，省掉一次 ToArray 拷贝
-                        byte[] whole = _fragmentsCompressed
-                            ? Inflate(_fragments.GetBuffer(), len)
-                            : _fragments.ToArray();
-                        _fragments.SetLength(0);
-                        _fragmenting = false;
+                        byte[] whole = EndFragment(out bool isText);
                         RaiseTraffic("<<<", "DATA", whole);
-                        RaiseMessage(whole, _fragmentsText);
+                        RaiseMessage(whole, isText);
                         return whole;
                     }
                     break;
@@ -884,6 +965,11 @@ public sealed class WebSocket : IDisposable
         finally
         {
             _recvGuard.Leave();
+        }
+        }
+        finally
+        {
+            _receiveLock.Release();
         }
     }
 
