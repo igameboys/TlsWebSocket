@@ -10,7 +10,7 @@
 
     <!-- NuGet 包元数据 -->
     <PackageId>TlsWebSocket</PackageId>
-    <Version>1.0.1</Version>
+    <Version>1.0.2</Version>
     <Authors>Wujindong</Authors>
     <Title>TlsWebSocket - ALPN WebSocket Client for .NET Framework 4.7.2</Title>
     <Description>精简的 WebSocket 客户端类库，结构仿照 websocket-sharp。传输层使用 TcpClient + BouncyCastle TLS 并显式协商 ALPN=http/1.1，解决 .NET Framework 4.7.2 上 ClientWebSocket / SslStream 因缺少 ALPN 被 Cloudflare 403 的问题。支持 permessage-deflate 压缩、同步/异步 API、证书链校验。</Description>
