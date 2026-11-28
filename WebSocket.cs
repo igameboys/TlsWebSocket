@@ -32,7 +32,7 @@ public sealed class WebSocket : IDisposable
     private TcpClient? _tcp;
     private TlsClientProtocol? _tlsProtocol;     // BC 协议对象：握手期间用于强制中断
     private Stream? _tls;                       // BouncyCastle TlsClientProtocol.Stream（握手完成后才可用）
-    private PrefixStream? _prefixStream;        // 握手粘连字节的视图；消费完后直接走底层流，避免跨帧丢失
+    private BufferedReadStream? _buffered;      // 预读缓冲：一次读满，帧头/载荷从内存切片，握手粘连字节作为初始内容
     // 写入用 Volatile 保证 release；热路径读取用普通 load（x86/x64 天然 acquire，零额外成本）
     private int _stateValue = (int)WebSocketState.New;
     private WebSocketState State
@@ -76,6 +76,13 @@ public sealed class WebSocket : IDisposable
 
     /// <summary>一条分片消息重组后的总长上限（字节），&lt;=0 表示不限。超出按 1009 断开。</summary>
     public long MaxMessageLength { get; set; } = 32L * 1024 * 1024;
+
+    /// <summary>
+    /// 接收预读缓冲大小（字节），默认 16KB。一次底层 ReadAsync 读满该缓冲，
+    /// 后续帧头/载荷从内存切片；调大可减少高频小帧的 IO 次数，但每连接多占一份内存。
+    /// 必须在 Connect 之前设置，连接后修改不影响当前连接。
+    /// </summary>
+    public int ReceiveBufferSize { get; set; } = 16 * 1024;
 
     public WebSocket(string url, params string[] protocols)
     {
@@ -257,9 +264,9 @@ public sealed class WebSocket : IDisposable
                 throw new WebSocketException(CloseStatusCode.ProtocolError,
                     "Sec-WebSocket-Accept 校验失败：响应与请求 key 不匹配（可能是代理或伪造服务端）");
 
-            // 只创建一次视图并跨帧复用：旧的每帧 new PrefixStream(_pending,..)+清空 _pending
-            // 会在首帧读完时丢弃尚未消费的粘连字节，第 2 帧起永久丢失（P0-1）
-            _prefixStream = rest.Length > 0 ? new PrefixStream(rest, ssl) : null;
+            // 把握手粘连字节作为预读缓冲的初始内容：既保住首帧不丢字节（P0-1），
+            // 又让后续帧头/载荷从内存切片，避免每帧多次底层 IO
+            _buffered = new BufferedReadStream(ssl, rest, ReceiveBufferSize);
 
             ParseExtensions(resp["Sec-WebSocket-Extensions"]);
 
@@ -381,7 +388,7 @@ public sealed class WebSocket : IDisposable
         _tls = null;
         _tlsProtocol = null;
         _tcp = null;
-        _prefixStream = null;
+        _buffered = null;
         if (tls != null) { try { tls.Dispose(); } catch { /* 忽略 */ } }
         // 握手失败时应用层流还未创建，协议对象需要单独关闭，避免底层流泄漏（P0-2）
         if (protocol != null) { try { protocol.Close(); } catch { /* 忽略 */ } }
@@ -793,13 +800,9 @@ public sealed class WebSocket : IDisposable
     private async Task<(Opcode Opcode, bool IsFinal, bool Compressed, byte[] Payload)> ReadFrameAsync(CancellationToken ct)
     {
         var s = _tls ?? throw new InvalidOperationException("尚未连接");
-        Stream source = s;
-        if (_prefixStream != null)
-        {
-            // 消费完后彻底置空：后续帧只剩一次判空，不再逐帧访问 Exhausted
-            if (!_prefixStream.Exhausted) source = _prefixStream;
-            else _prefixStream = null;
-        }
+        // 常驻预读缓冲：内部命中时 ReadAsync 同步完成，底层 IO 只在缓冲耗尽时发生。
+        // 握手粘连字节已在构造时注入，无需再逐帧切换流。
+        Stream source = _buffered ?? s;
 
         var frame = await WebSocketFrame.ReadFrameAsync(source, _frameScratch, MaxFrameLength, ct).ConfigureAwait(false);
 

@@ -89,6 +89,8 @@ ws.Close();                 // Close(CloseStatusCode.Custom, "bye") 亦可
   `EnabledSslProtocols` 仅兼容旧代码保留、已标记 `Obsolete`——TLS 版本由 BouncyCastle 协商，该属性不生效
 - 规模上限（`<=0` 表示不限）：`MaxFrameLength`（默认 16MB，单帧）、`MaxMessageLength`（默认 32MB，分片消息总量）。
   超限按 1009 断开，且校验发生在任何缓冲分配之前
+- `ReceiveBufferSize`（默认 16KB）：接收预读缓冲大小，一次底层读取填满后，帧头与载荷从内存切片，
+  高频小帧的底层 IO 从每帧 2~3 次降到约每 16KB 一次。调大可减少 IO，但每连接多占一份内存；需在 `Connect` 前设置
 - `ReceiveLoopAsync()` 会自动收到关闭为止，适合不需要自己控制节奏的场景；
   本地 `CloseAsync()`/`Dispose()` 造成的读中断不会让这个任务抛异常
 
