@@ -109,3 +109,43 @@ BouncyCastle 2.7.0 未暴露服务端实际选择的 ALPN，`Negotiated` 属性�
   `AbortSocket` 对阻塞中的 DNS 无效），再逐地址 `TcpClient(AddressFamily).ConnectAsync(IPAddress, port)`。
   单地址上限 `min(剩余预算, 5s)`，防止黑洞地址吃掉整个 `ConnectTimeout`；每次尝试前把 `_tcp` 指向当前 socket，
   这样 `AbortSocket` 仍能打断。全部失败时抛最后一个异常。
+
+## 第三批（P2：出站压缩 / 双向 TLS / 多目标框架）
+
+### 出站压缩
+
+- 入站解压一直可用；出站压缩由 `CompressOutbound` 显式开启，`CompressThreshold`（默认 256 字节）控制最小长度。
+- 压缩实现是**每消息一次性**的 `DeflateStream`，写完剥掉末尾 `00 00 FF FF`（RFC 7692 §7.2.1）。
+- 生效条件收紧到 `IsOutboundCompressionActive`：`CompressOutbound && Compression == Deflate &&
+  ClientNoContextTakeover && ClientMaxWindowBits >= 15`。原因是本实现的压缩器不复用上下文、窗口固定 15 位：
+  服务端若声明 `client_max_window_bits < 15`，对端可能解不开；不满足条件时**自动退回明文**，
+  而不是发一帧对端解析不了的压缩数据。判断点在 `SendDataAsync` 里，`Statistics` 与 `Traffic` 都按实际发出的字节计。
+
+### 双向 TLS
+
+- `ClientSslConfiguration.ClientCertificates`（`X509CertificateCollection`）透传到 `AlpnTlsClient`；
+  `ValidatingAuthentication.GetClientCredentials` 回调 `CreateClientCredentials`。
+- **不走 `BcDefaultTlsCredentialedSigner`**。那条路要用 `DotNetUtilities.GetRsaKeyPair` 导出私钥参数，
+  而 .NET Framework 上从 PFX 导入的证书（`new X509Certificate2(pfx)`，不带 `Exportable`）调
+  `RSACng.ExportParameters(true)` 会抛 `CryptographicException: 不支持请求的操作`，
+  再导出 PFX 也失败（`句柄处于错误状态`），BC 把它包装成 `internal_error(80)`，现场只剩一个看不懂的告警。
+- 改为自己实现 `TlsCredentialedSigner`（`RsaCredentialedSigner` / `EcdsaCredentialedSigner`）：
+  `GenerateRawSignature(hash)` 直接调 `RSA.SignHash` / `ECDsa.SignHash`，`GetStreamSigner()` 返回 null
+  让 BC 走前者。私钥始终留在原密钥句柄里，CNG/HSM 不可导出的密钥同样可用。
+- **ECDSA 签名格式**：TLS 要求 DER 的 `ECDSA-Sig-Value`，而 .NET Framework 的 `ECDsaCng.SignHash`
+  返回 IEEE P1363 定长拼接（r‖s，P-256 为 64 字节）。`ToDer` 按首字节判断（DER 必以 `0x30` 开头），
+  否则拆半、去前导零、按需补 `0x00`，再包成 `SEQUENCE { INTEGER r, INTEGER s }`。
+  不转的话服务端解析签名失败，Windows schannel 侧只报 `调用 SSPI 失败`。
+- 算法选择：按证书公钥 OID 判断 RSA(`1.2.840.113549.1.1.1`) / EC(`1.2.840.10045.2.1`)，
+  再从服务端 `CertificateRequest.SupportedSignatureAlgorithms` 里挑匹配项；
+  优先级 `rsa(PKCS#1) → rsa_pss_rsae → ecdsa → sha1`，即同强度下优先兼容性更好的 PKCS#1。
+- 一张证书都用不了时抛 `TlsFatalAlert(HandshakeFailure=40)` 并带说明信息，比静默不回证书好排查。
+- 签名器持有私钥句柄，`AlpnTlsClient` 实现 `IDisposable`，`ConnectAsync` 在 `finally` 里释放。
+
+### 多目标框架
+
+- `TargetFrameworks` 改为 `net472;netstandard2.0`。`Compat.cs` 里的 `Index/Range`、`KeyValuePair.Deconstruct`、
+  `BinaryUtil` 本来就是为「缺这些 API 的运行时」准备的，两个目标都适用，无需 `#if`。
+- 没有单独出 `net48` 资产：`net48` 与 `net472` 二进制兼容，NuGet 会把 `net48` 项目解析到 `net472` 资产，
+  多一个 TFM 只是多一份同样的 DLL。
+- 验证方式：把 `netstandard2.0` 产物直接 `Reference` 进一个 `net472` 测试宿主，跑同一套 45 项用例，全绿。

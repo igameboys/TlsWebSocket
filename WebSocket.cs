@@ -296,6 +296,30 @@ public sealed class WebSocket : IDisposable
     /// </summary>
     public bool CompressionEnabled { get; set; } = true;
 
+    /// <summary>
+    /// 是否压缩**出站**消息（默认 false，即只解压入站、发送保持明文）。
+    /// <para>
+    /// 出站压缩要求服务端回显 <c>client_no_context_takeover</c> 且不限制
+    /// <c>client_max_window_bits</c>，否则自动退化为不压缩——因为本实现用 BCL 的
+    /// <see cref="DeflateStream"/>，无法跨消息保持压缩上下文，也无法把窗口调小。
+    /// </para>
+    /// </summary>
+    public bool CompressOutbound { get; set; }
+
+    /// <summary>出站压缩阈值（字节，默认 256）：小于该长度的消息不压缩，避免压完反而变大。</summary>
+    public int CompressThreshold { get; set; } = 256;
+
+    /// <summary>服务端是否同意 <c>client_no_context_takeover</c>（出站压缩的前提）。</summary>
+    public bool ClientNoContextTakeover { get; private set; }
+
+    /// <summary>服务端允许的客户端压缩窗口位数（8~15，默认 15）。小于 15 时关闭出站压缩。</summary>
+    public int ClientMaxWindowBits { get; private set; } = 15;
+
+    /// <summary>出站压缩是否真正生效（协商结果 + 开关 + 窗口位数都满足）。</summary>
+    public bool IsOutboundCompressionActive =>
+        CompressOutbound && Compression == CompressionMethod.Deflate
+        && ClientNoContextTakeover && ClientMaxWindowBits >= 15;
+
     /// <summary>收发统计快照。计数用 Interlocked 维护，读路径不加锁。</summary>
     public WebSocketStatistics Statistics => new WebSocketStatistics(
         Interlocked.Read(ref _bytesSent), Interlocked.Read(ref _bytesReceived),
@@ -459,19 +483,28 @@ public sealed class WebSocket : IDisposable
                 if (IsSecure)
                 {
                     var client = new AlpnTlsClient(_uri.Host, SslConfiguration.ApplicationProtocols,
-                        SslConfiguration.CheckCertificateRevocation, SslConfiguration.RemoteCertificateValidationCallback);
+                        SslConfiguration.CheckCertificateRevocation, SslConfiguration.RemoteCertificateValidationCallback,
+                        SslConfiguration.ClientCertificates);
                     var tls = new TlsClientProtocol(raw);
                     // BC 2.7.0 的 Stream 属性返回内部字段 m_tlsStream，它在 CompleteHandshake() 中才创建。
                     // 不能在握手前读取并缓存——那会永远拿到 null，导致写 Upgrade 请求时空引用。
                     // 保存协议对象本身，供握手超时时强制中断阻塞读。
                     _tlsProtocol = tls;
-                    // BC 的握手是同步阻塞的，放线程池执行；同样用超时 + 关 socket 兜底，
-                    // 否则对端半开时会永久挂在这里（P0-2）。
-                    await WithTimeoutAsync(Task.Run(() => tls.Connect(client)), HandshakeTimeout, ct,
-                        $"TLS 握手超时（{HandshakeTimeout} ms）", AbortSocket).ConfigureAwait(false);
-                    // 握手成功后重新读取：此时 m_tlsStream 才真正存在。
-                    _tls = tls.Stream ?? throw new WebSocketException("TLS 握手完成但未取得应用层流（BouncyCastle Stream 为空）");
-                    Negotiated = $"TLS (BouncyCastle) alpn={string.Join(",", SslConfiguration.ApplicationProtocols)}";
+                    try
+                    {
+                        // BC 的握手是同步阻塞的，放线程池执行；同样用超时 + 关 socket 兜底，
+                        // 否则对端半开时会永久挂在这里（P0-2）。
+                        await WithTimeoutAsync(Task.Run(() => tls.Connect(client)), HandshakeTimeout, ct,
+                            $"TLS 握手超时（{HandshakeTimeout} ms）", AbortSocket).ConfigureAwait(false);
+                        // 握手成功后重新读取：此时 m_tlsStream 才真正存在。
+                        _tls = tls.Stream ?? throw new WebSocketException("TLS 握手完成但未取得应用层流（BouncyCastle Stream 为空）");
+                        Negotiated = $"TLS (BouncyCastle) alpn={string.Join(",", SslConfiguration.ApplicationProtocols)}";
+                    }
+                    finally
+                    {
+                        // 握手结束（成功或失败）后不再需要客户端证书的私钥句柄
+                        client.Dispose();
+                    }
                 }
                 else
                 {
@@ -494,8 +527,11 @@ public sealed class WebSocket : IDisposable
                 req.SetHeader("Sec-WebSocket-Protocol", string.Join(", ", _protocols));
             // 明确要求 server_no_context_takeover：本实现按「每条消息」新建 inflater（BCL 没有
             // 可跨消息复用的增量 inflate），若服务端保留窗口，跨消息回溯引用就会解不出来。
+            // client_no_context_takeover 是出站压缩的前提：只有服务端回显它，
+            // 我们才能用「每条消息一个全新 deflater」的方式压缩（同样受 BCL 限制）。
             if (CompressionEnabled)
-                req.SetHeader("Sec-WebSocket-Extensions", "permessage-deflate; client_max_window_bits; server_no_context_takeover");
+                req.SetHeader("Sec-WebSocket-Extensions",
+                    "permessage-deflate; client_max_window_bits; server_no_context_takeover; client_no_context_takeover");
             req.SetHeader("Accept-Language", "zh-CN,zh;q=0.9");
             req.SetHeader("Accept-Encoding", "gzip, deflate, br, zstd");
             foreach (var (k, v) in _customHeaders) req.SetHeader(k, v);
@@ -612,6 +648,8 @@ public sealed class WebSocket : IDisposable
     {
         Compression = CompressionMethod.None;
         DeflateServerNoContextTakeover = false;
+        ClientNoContextTakeover = false;
+        ClientMaxWindowBits = 15;
         if (string.IsNullOrWhiteSpace(header)) return;
 
         // 没请求扩展却收到扩展：RFC 6455 §9.1 要求客户端让握手失败，不能默默接受
@@ -655,9 +693,20 @@ public sealed class WebSocket : IDisposable
                 }
                 else if (pname.Equals("client_max_window_bits", StringComparison.OrdinalIgnoreCase))
                 {
-                    // 客户端请求时未带值，服务端可回带 8~15
-                    if (pval != null && (!int.TryParse(pval, out int bits) || bits < 8 || bits > 15))
-                        throw new WebSocketException(CloseStatusCode.ProtocolError, "client_max_window_bits 必须是 8~15");
+                    // 客户端请求时未带值，服务端可回带 8~15；小于 15 时我们的 deflater
+                    // （固定 15 位窗口）可能产出服务端解不动的引用，出站压缩会因此自动关闭
+                    if (pval != null)
+                    {
+                        if (!int.TryParse(pval, out int bits) || bits < 8 || bits > 15)
+                            throw new WebSocketException(CloseStatusCode.ProtocolError, "client_max_window_bits 必须是 8~15");
+                        ClientMaxWindowBits = bits;
+                    }
+                }
+                else if (pname.Equals("client_no_context_takeover", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (pval != null)
+                        throw new WebSocketException(CloseStatusCode.ProtocolError, "client_no_context_takeover 不应带值");
+                    ClientNoContextTakeover = true;
                 }
                 else
                 {
@@ -953,12 +1002,50 @@ public sealed class WebSocket : IDisposable
     {
         if (data == null) throw new ArgumentNullException(nameof(data));
         EnsureOpen();
+
+        // 出站压缩：协商结果允许（client_no_context_takeover + 15 位窗口）且开关打开时才做；
+        // 压缩后反而变大（小消息 / 高熵数据）就退回明文
+        byte[] payload = data;
+        bool compressed = false;
+        if (data.Length >= CompressThreshold && IsOutboundCompressionActive)
+        {
+            byte[] deflated = Deflate(data);
+            if (deflated.Length < data.Length)
+            {
+                payload = deflated;
+                compressed = true;
+            }
+        }
+
         var frame = opcode == Opcode.Binary
-            ? WebSocketFrame.CreateBinary(data, true)
-            : WebSocketFrame.CreateText(data, true);
-        RaiseTraffic(">>>", label, data);
+            ? WebSocketFrame.CreateBinary(payload, true, compressed)
+            : WebSocketFrame.CreateText(payload, true, compressed);
+        RaiseTraffic(">>>", label, data);     // Traffic 始终显示压缩前的原文
         await WriteFrameAsync(frame, ct).ConfigureAwait(false);
         Interlocked.Increment(ref _messagesSent);
+    }
+
+    /// <summary>
+    /// permessage-deflate 压缩：raw deflate + 去掉尾部 <c>00 00 FF FF</c>（RFC 7692 §7.2.1）。
+    /// BCL 的 <see cref="DeflateStream"/> 无法做 Z_SYNC_FLUSH，产出的是带 BFINAL 的完整流；
+    /// 接收方补回 <c>00 00 FF FF</c> 后仍能正确解出（inflate 在 BFINAL 处结束、忽略尾部），
+    /// 这也是必须要求 <c>client_no_context_takeover</c> 的原因——每条消息都用全新上下文。
+    /// </summary>
+    private static byte[] Deflate(byte[] data)
+    {
+        using var ms = new MemoryStream(data.Length / 2 + 64);
+        using (var ds = new DeflateStream(ms, CompressionLevel.Optimal, true))
+            ds.Write(data, 0, data.Length);
+
+        byte[] raw = ms.ToArray();
+        int len = raw.Length;
+        if (len >= 4 && raw[len - 4] == 0 && raw[len - 3] == 0 && raw[len - 2] == 0xFF && raw[len - 1] == 0xFF)
+            len -= 4;
+        if (len == raw.Length) return raw;
+
+        var trimmed = new byte[len];
+        Buffer.BlockCopy(raw, 0, trimmed, 0, len);
+        return trimmed;
     }
 
     public async Task PingAsync(CancellationToken ct = default)

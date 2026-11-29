@@ -43,11 +43,11 @@ internal sealed class WebSocketFrame
     internal bool IsControl => _opcode is Opcode.Close or Opcode.Ping or Opcode.Pong;
     internal PayloadData PayloadData => _payload;
 
-    internal static WebSocketFrame CreateText(byte[] data, bool mask) =>
-        new(Fin.Final, Opcode.Text, data, false, mask);
+    internal static WebSocketFrame CreateText(byte[] data, bool mask, bool compressed = false) =>
+        new(Fin.Final, Opcode.Text, data, compressed, mask);
 
-    internal static WebSocketFrame CreateBinary(byte[] data, bool mask) =>
-        new(Fin.Final, Opcode.Binary, data, false, mask);
+    internal static WebSocketFrame CreateBinary(byte[] data, bool mask, bool compressed = false) =>
+        new(Fin.Final, Opcode.Binary, data, compressed, mask);
 
     internal static WebSocketFrame CreatePing(bool mask) =>
         new(Fin.Final, Opcode.Ping, [], false, mask);

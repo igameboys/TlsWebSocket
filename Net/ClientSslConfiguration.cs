@@ -1,5 +1,6 @@
 using System.Net.Security;
 using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 
 namespace TlsWebSocket.Net;
 
@@ -34,4 +35,14 @@ public sealed class ClientSslConfiguration
     /// </para>
     /// </summary>
     public RemoteCertificateValidationCallback? RemoteCertificateValidationCallback { get; set; }
+
+    /// <summary>
+    /// 客户端证书（双向 TLS / mTLS）。服务端在握手时发出 CertificateRequest 才会使用，
+    /// 否则配置了也不会发送。
+    /// <para>
+    /// 集合里的证书会按顺序尝试，取第一张**带 RSA 私钥**的证书签名（当前只支持 RSA，
+    /// ECDSA 客户端证书会因找不到可用私钥而握手失败）。只发送叶子证书，不附带中间证书。
+    /// </para>
+    /// </summary>
+    public X509CertificateCollection? ClientCertificates { get; set; }
 }

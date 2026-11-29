@@ -1,6 +1,6 @@
 # TlsWebSocket
 
-面向 **.NET Framework 4.7.2** 的轻量 WebSocket 客户端。传输层使用 `TcpClient` + BouncyCastle TLS，
+面向 **.NET Framework 4.7.2+** 与 **.NET Standard 2.0** 的轻量 WebSocket 客户端。传输层使用 `TcpClient` + BouncyCastle TLS，
 在握手时显式协商 `ALPN = http/1.1`，从而解决 `ClientWebSocket` / `SslStream` 因缺少 ALPN 被
 Cloudflare 等 CDN 直接返回 **403** 的问题。API 结构参照 [websocket-sharp](https://github.com/sta/websocket-sharp)，
 上手成本低；纯托管实现，唯一的第三方依赖是 `BouncyCastle.Cryptography`。
@@ -41,8 +41,12 @@ await ws.SendAsync("{\"op\":\"subscribe\"}");
 - **ALPN 协商**：握手时携带 `ALPN=http/1.1` 与 SNI，协议列表可配置。
 - **证书校验**：完整证书链（含服务端下发的中间证书）+ 逐条 SAN 比对，通配符只匹配一级标签，无 SAN 时回退 CN；
   需要自签证书、私有 CA 或证书固定时，可挂自定义校验回调。
+- **双向 TLS（mTLS）**：`SslConfiguration.ClientCertificates` 配置客户端证书，握手时响应服务端的
+  `CertificateRequest`。支持 RSA（PKCS#1 v1.5 / PSS）与 ECDSA 私钥，且**不导出私钥参数**，
+  因此 CNG/HSM 里不可导出的密钥同样可用。
 - **严格握手校验**：状态码 101、`Upgrade` / `Connection` 令牌、`Sec-WebSocket-Accept`、子协议四项全部校验，防代理劫持与伪造服务端。
-- **permessage-deflate**：自动请求并解析压缩扩展，按「消息」而非「帧」解压（分片先重组再 inflate）；可用 `CompressionEnabled` 关闭。
+- **permessage-deflate**：自动请求并解析压缩扩展，按「消息」而非「帧」解压（分片先重组再 inflate）；
+  入站始终按协商结果处理，出站压缩需显式开启（`CompressOutbound`），可用 `CompressionEnabled` 整体关闭。
 - **分片消息重组**：正确处理 FIN/CONT 序列，跨帧复用缓冲。
 - **文本与二进制帧**：`SendAsync` 发文本帧，`SendBinaryAsync` 发二进制帧。
 - **外部流接入**：`CreateFromStream` 可直接接管已连接的流（代理隧道、自定义传输、测试桩），跳过 TCP/TLS 建立。
@@ -61,11 +65,13 @@ await ws.SendAsync("{\"op\":\"subscribe\"}");
 ## 适用场景
 
 - 在 **.NET Framework 4.7.2+** 的桌面/服务端程序里连接 `wss://` 服务，且目标站点位于 Cloudflare 等要求 ALPN 的 CDN 之后。
+- 服务端要求**客户端证书**（mTLS）的私有接口、企业内网网关、金融/物联网设备通道。
 - 需要同时支持同步阻塞式写法的老代码（控制台、Windows 服务、后台线程）。
 - 需要观察每一帧收发内容（行情推送、协议调试）。
 - 不希望引入 `System.Net.WebSockets` 之外的重型依赖，只需一个单文件级别的客户端。
 
-不适合：需要 WebSocket **服务端**、需要 HTTP 代理/重定向/Cookie 容器、或目标平台是 .NET Core / .NET 5+（这些平台自带 ALPN，直接用 `ClientWebSocket` 即可）。
+不适合：需要 WebSocket **服务端**、需要 HTTP 代理/重定向/Cookie 容器。目标平台是 .NET Core / .NET 5+ 时，
+本包也能引用（`netstandard2.0` 资产），但这些平台自带 ALPN，直接用内置 `ClientWebSocket` 更省事。
 
 ## 安装
 
@@ -82,7 +88,7 @@ Install-Package TlsWebSocket
 或在 `packages.config` / `PackageReference` 中引用：
 
 ```xml
-<PackageReference Include="TlsWebSocket" Version="1.1.0" />
+<PackageReference Include="TlsWebSocket" Version="1.2.0" />
 ```
 
 > 使用旧式（非 SDK 风格）`.csproj` 时，`dotnet add package` 可能不可用，请手动添加 `PackageReference`
@@ -240,6 +246,17 @@ await ws.CloseAsync(CloseStatusCode.Normal, "done");
 | `MaxMessageLength` | `32 MB` | 分片消息总长上限，`<=0` 不限，超限按 1009 断开 |
 | `ReceiveBufferSize` | `16384` | 接收预读缓冲大小；调大可减少底层 IO 次数，但每连接多占一份内存 |
 | `CompressionEnabled` | `true` | 是否请求 permessage-deflate。关闭后握手不发扩展头，服务端仍返回扩展则按 1010 失败 |
+| `CompressOutbound` | `false` | 是否压缩**出站**消息。默认关闭，因为多数服务端只压缩下行 |
+| `CompressThreshold` | `256` | 出站消息达到该字节数才压缩；小于此值压缩反而变大 |
+
+协商结果（只读，握手后有效）：
+
+| 属性 | 说明 |
+|---|---|
+| `Compression` | 协商到的压缩方法，未协商为 `None` |
+| `ClientNoContextTakeover` | 服务端是否要求客户端不复用压缩上下文 |
+| `ClientMaxWindowBits` | 协商到的客户端窗口位宽，默认 `15` |
+| `IsOutboundCompressionActive` | 出站压缩是否真正生效。只有 `CompressOutbound` 已开、且服务端回了 `client_no_context_takeover` 与 `client_max_window_bits=15` 时才为 `true`；否则发送时自动退回明文，不会发出对端解不了的帧 |
 
 ### TLS / ALPN
 
@@ -250,6 +267,7 @@ await ws.CloseAsync(CloseStatusCode.Normal, "done");
 | `ApplicationProtocols` | `["http/1.1"]` | ALPN **请求**列表 |
 | `CheckCertificateRevocation` | `false` | 是否在线检查吊销（`NoCheck` / `Online`） |
 | `RemoteCertificateValidationCallback` | `null` | 自定义证书校验；为 `null` 时走内置严格校验 |
+| `ClientCertificates` | `null` | 双向 TLS 的客户端证书集合，按顺序挑第一张可用的 |
 | `EnabledSslProtocols` | — | 已标记 `Obsolete`，**不生效**：TLS 版本由 BouncyCastle 协商 |
 
 ```csharp
@@ -275,18 +293,37 @@ ws.SslConfiguration.RemoteCertificateValidationCallback = (sender, cert, chain, 
      chain.ChainElements[chain.ChainElements.Count - 1].Certificate.Thumbprint == rootThumbprint);
 ```
 
+### 双向 TLS（客户端证书）
+
+```csharp
+// 从 PFX 加载客户端证书（含私钥）
+var clientCert = new X509Certificate2(@"C:\certs\client.pfx", "password",
+    X509KeyStorageFlags.MachineKeySet | X509KeyStorageFlags.Exportable);
+
+var ws = new WebSocket("wss://internal.example.com/socket");
+ws.SslConfiguration.ClientCertificates = new X509CertificateCollection { clientCert };
+await ws.ConnectAsync();
+```
+
+- 支持 **RSA**（服务端给 `rsa_pkcs1_*` 时用 PKCS#1 v1.5，给 `rsa_pss_*` 时用 PSS）与 **ECDSA** 私钥。
+- 私钥**不做导出**，直接调用 `SignHash` 签名，因此 CNG/HSM 中标记为不可导出的密钥同样可用。
+- 集合里按顺序尝试，跳过没有私钥或密钥类型不被服务端接受的证书；一张都用不了时握手以
+  `handshake_failure(40)` 失败，并在异常信息里说明原因。
+- 握手结束后会释放签名期间打开的私钥句柄。
+
 ## 兼容性与依赖
 
 | 项 | 要求 |
 |---|---|
-| 目标框架 | `net472`（.NET Framework 4.7.2） |
-| 支持的系统 | 任何可运行 .NET Framework 4.7.2 的 Windows 环境 |
+| 目标框架 | `net472`（.NET Framework 4.7.2 及以上）与 `netstandard2.0` |
+| 支持的系统 | 任何可运行 .NET Framework 4.7.2+ 的 Windows 环境；`.NET Core 2.0+ / .NET 5+` 走 `netstandard2.0` 资产 |
 | 语言/运行时特性 | 编译期启用 `Nullable`；库内部已附带 `Index/Range` 等兼容实现，消费方无需额外补丁 |
 | 第三方依赖 | `BouncyCastle.Cryptography` **2.7.0**（随包自动还原） |
 | 符号包 | 提供 `.snupkg`，支持源码级调试 |
 | 许可证 | MIT |
 
-> 本包只提供 `net472` 资产。在 .NET Core / .NET 5+ 项目中引用会命中不兼容的框架资产，请改用内置 `ClientWebSocket`。
+> `net48` 与 `net472` 二进制兼容，因此没有单独出 `net48` 资产：.NET Framework 4.8 项目会自动命中 `net472`，
+> 行为完全一致。`netstandard2.0` 资产已用同一套用例在 .NET Framework 宿主上验证通过。
 
 ## 注意事项
 
@@ -365,6 +402,16 @@ A：`SendBinaryAsync(byte[])` / `SendBinary(byte[])`。`SendAsync` 系列固定�
 **Q：`CloseAsync` 为什么要等一会儿才返回？**
 A：默认会等对端回 Close 帧（`WaitForPeerClose = true`），完成关闭握手，最多等 `CloseTimeout`。
 对端不回时就是这段时间。介意延迟可设 `WaitForPeerClose = false`。
+
+**Q：开了 `CompressOutbound` 但消息没被压缩？**
+A：出站压缩要求服务端在 `permessage-deflate` 响应里同时给出 `client_no_context_takeover` 和
+`client_max_window_bits=15`，否则本实现会主动退回明文（`IsOutboundCompressionActive == false`），
+避免发出对端解不开的帧。另外消息长度要 ≥ `CompressThreshold`（默认 256 字节）才会压缩。
+服务端只回 `server_no_context_takeover` 是常见情况，此时压缩只作用于下行。
+
+**Q：mTLS 握手失败，报 `handshake_failure(40)`？**
+A：说明 `ClientCertificates` 里的证书一张都用不了：要么没有私钥，要么密钥类型（RSA/ECDSA）对应的签名算法
+不在服务端的 `CertificateRequest` 列表中。检查证书是否带私钥、是否被服务端信任，以及服务端是否接受该密钥类型。
 
 ## 许可证
 

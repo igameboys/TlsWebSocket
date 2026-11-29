@@ -12,4 +12,10 @@ internal static class AlertCodes
 
     /// <summary>unknown_ca(48)：证书链无法构建到受信根。</summary>
     internal const short UnknownCa = 48;
+
+    /// <summary>handshake_failure(40)：无法用现有配置完成握手（如客户端证书没有可用私钥）。</summary>
+    internal const short HandshakeFailure = 40;
+
+    /// <summary>internal_error(80)：本地错误导致握手无法继续。</summary>
+    internal const short InternalError = 80;
 }
