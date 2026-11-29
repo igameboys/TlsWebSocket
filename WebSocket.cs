@@ -1,5 +1,7 @@
 using Org.BouncyCastle.Tls;
+using System.Diagnostics;
 using System.IO.Compression;
+using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using TlsWebSocket.Net;
@@ -33,6 +35,9 @@ public sealed class WebSocket : IDisposable
     private TlsClientProtocol? _tlsProtocol;     // BC 协议对象：握手期间用于强制中断
     private Stream? _tls;                       // BouncyCastle TlsClientProtocol.Stream（握手完成后才可用）
     private BufferedReadStream? _buffered;      // 预读缓冲：一次读满，帧头/载荷从内存切片，握手粘连字节作为初始内容
+    // 由 CreateFromStream 注入的已连接流：跳过 TCP/TLS 建立，只做 Upgrade 握手。
+    // 生命周期与自建连接一致——由本对象负责释放。
+    private readonly Stream? _externalStream;
     // 写入用 Volatile 保证 release；热路径读取用普通 load（x86/x64 天然 acquire，零额外成本）
     private int _stateValue = (int)WebSocketState.New;
     private WebSocketState State
@@ -54,6 +59,9 @@ public sealed class WebSocket : IDisposable
     // _closeIntent 标记「本地主动关闭」，接收循环据此把随之而来的读失败当成正常收尾（P1-8）
     private int _closeNotified;
     private int _closeIntent;
+    // 关闭通知的异步信号：CloseAsync 等对端 Close 时用它判断「已有接收者完成了收尾」
+    private readonly TaskCompletionSource<bool> _closedTcs =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     // 本地关闭的参数：必须先于关 socket 写入，供接收循环与 CloseAsync 共用同一组值。
     // 否则接收循环写死 Normal/""，可能抢在 CloseAsync 的真实 code/reason 之前触发 OnClose。
@@ -156,6 +164,13 @@ public sealed class WebSocket : IDisposable
     /// </summary>
     public int ControlFrameTimeout { get; set; } = 2_000;
 
+    /// <summary>
+    /// 主动关闭时是否等待对端回 Close 帧（默认 true）。写完 Close 立刻关 socket，
+    /// 对端常常还没读完就收到 RST，服务端侧会把这次关闭记成异常断开（1006）。
+    /// 等待受 <see cref="CloseTimeout"/> 约束，超时即强制断开。
+    /// </summary>
+    public bool WaitForPeerClose { get; set; } = true;
+
     /// <summary>TCP 连接超时（毫秒），&lt;=0 表示不限。net472 上靠关 socket 实现。</summary>
     public int ConnectTimeout { get; set; } = 10_000;
 
@@ -193,14 +208,59 @@ public sealed class WebSocket : IDisposable
     public int ReceiveBufferSize { get; set; } = 16 * 1024;
 
     public WebSocket(string url, params string[] protocols)
+        : this(ParseUri(url), protocols ?? [], null)
     {
-        if (string.IsNullOrWhiteSpace(url)) throw new ArgumentException("url 不能为空", nameof(url));
-        _uri = new Uri(url);
-        if (_uri.Scheme is not ("ws" or "wss"))
-            throw new ArgumentException("只支持 ws:// 或 wss://", nameof(url));
-        _protocols = protocols ?? [];
+    }
+
+    private WebSocket(Uri uri, string[] protocols, Stream? externalStream)
+    {
+        _uri = uri;
+        _protocols = protocols;
+        _externalStream = externalStream;
         _recvGuard = new IoGuard(this);
         _sendGuard = new IoGuard(this);
+    }
+
+    private static Uri ParseUri(string url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) throw new ArgumentException("url 不能为空", nameof(url));
+        var uri = new Uri(url);
+        if (uri.Scheme is not ("ws" or "wss"))
+            throw new ArgumentException("只支持 ws:// 或 wss://", nameof(url));
+        return uri;
+    }
+
+    /// <summary>
+    /// 用一个已经建立的流创建客户端：跳过 TCP 连接与 TLS 握手，直接在该流上做 Upgrade 握手。
+    /// 适用于 HTTP 代理 CONNECT 隧道、SSH/其他隧道、以及不需要真实网络的测试桩。
+    /// <para>
+    /// <paramref name="isSecure"/> 只影响 Host 之外的语义（<see cref="IsSecure"/> 与日志），
+    /// 流本身是否加密由调用方负责；库不会在此流上再做 TLS。
+    /// </para>
+    /// <para>
+    /// 流的所有权移交本对象：<see cref="Dispose"/>、关闭与超时打断都会释放它。
+    /// </para>
+    /// </summary>
+    /// <param name="stream">已连接的、可读可写的传输流（若为 wss，必须是已完成 TLS 握手的流）。</param>
+    /// <param name="host">Host 首部使用的主机名（可含端口）。</param>
+    /// <param name="pathAndQuery">请求路径与查询串，如 <c>/socket?uid=1</c>。</param>
+    /// <param name="isSecure">是否为 TLS 连接，决定 <see cref="IsSecure"/> 与默认端口语义。</param>
+    /// <param name="protocols">子协议列表，写入 Sec-WebSocket-Protocol。</param>
+    public static WebSocket CreateFromStream(Stream stream, string host, string pathAndQuery,
+        bool isSecure = true, params string[] protocols)
+    {
+        if (stream == null) throw new ArgumentNullException(nameof(stream));
+        if (!stream.CanRead || !stream.CanWrite)
+            throw new ArgumentException("流必须同时可读可写", nameof(stream));
+        if (string.IsNullOrWhiteSpace(host))
+            throw new ArgumentException("host 不能为空", nameof(host));
+        if (pathAndQuery == null) throw new ArgumentNullException(nameof(pathAndQuery));
+        if (pathAndQuery.Length == 0) pathAndQuery = "/";
+        else if (pathAndQuery[0] != '/') pathAndQuery = "/" + pathAndQuery;
+
+        string scheme = isSecure ? "wss" : "ws";
+        var uri = new Uri($"{scheme}://{host}{pathAndQuery}");
+        return new WebSocket(uri, protocols ?? [], stream);
     }
 
     // ── 属性 ──
@@ -212,7 +272,37 @@ public sealed class WebSocket : IDisposable
     /// 此处回显 SslConfiguration.ApplicationProtocols 的请求值，不代表服务端最终选择（P1-5）。
     /// </summary>
     public string Negotiated { get; private set; } = "";
+
+    /// <summary>
+    /// 服务端最终选中的子协议；未协商子协议时为 null。
+    /// 服务端返回未请求的协议会在握手阶段直接失败（RFC 6455 §4.1）。
+    /// </summary>
+    public string? SubProtocol { get; private set; }
+
+    /// <summary>
+    /// 握手响应头（名称大小写不敏感，同名头已按 ", " 合并）。
+    /// 握手失败时同样可用，便于诊断 CDN/代理拦截（例如 Cloudflare 的 cf-ray、限流头）。
+    /// </summary>
+    public IReadOnlyDictionary<string, string> ResponseHeaders { get; private set; } = EmptyHeaders;
+
+    private static readonly IReadOnlyDictionary<string, string> EmptyHeaders =
+        new Dictionary<string, string>(0);
+
     public CompressionMethod Compression { get; private set; } = CompressionMethod.None;
+
+    /// <summary>
+    /// 是否请求 permessage-deflate（默认 true）。设为 false 时握手不再发送
+    /// <c>Sec-WebSocket-Extensions</c>，服务端若仍返回扩展会按 1010 失败。必须在 Connect 之前设置。
+    /// </summary>
+    public bool CompressionEnabled { get; set; } = true;
+
+    /// <summary>收发统计快照。计数用 Interlocked 维护，读路径不加锁。</summary>
+    public WebSocketStatistics Statistics => new WebSocketStatistics(
+        Interlocked.Read(ref _bytesSent), Interlocked.Read(ref _bytesReceived),
+        Interlocked.Read(ref _framesSent), Interlocked.Read(ref _framesReceived),
+        Interlocked.Read(ref _messagesSent), Interlocked.Read(ref _messagesReceived));
+
+    private long _bytesSent, _bytesReceived, _framesSent, _framesReceived, _messagesSent, _messagesReceived;
 
     /// <summary>
     /// 服务端是否同意 <c>server_no_context_takeover</c>。本实现按消息新建 inflater，
@@ -291,6 +381,61 @@ public sealed class WebSocket : IDisposable
     public void ReceiveLoop(CancellationToken ct = default) => ReceiveLoopAsync(ct).GetAwaiter().GetResult();
 
     // ── 连接 ──
+
+    /// <summary>
+    /// 建立 TCP 连接：先解析地址（放线程池并纳入超时），再逐个地址尝试。
+    /// 旧实现直接 <c>TcpClient.ConnectAsync(host, port)</c>：DNS 阶段卡住时 AbortSocket 完全无效，
+    /// 多地址（IPv6/IPv4）场景也无法限制单地址耗时。
+    /// </summary>
+    private async Task ConnectTcpAsync(int port, CancellationToken ct)
+    {
+        var sw = Stopwatch.StartNew();
+        int budget = ConnectTimeout;
+
+        // Dns.GetHostAddresses 是同步阻塞调用，关 socket 对它无效：放到线程池，
+        // 至少让调用方在 ConnectTimeout 内失败，而不是被一次卡死的解析无限拖住。
+        IPAddress[] addresses = await WithTimeoutAsync(
+            Task.Run(() => Dns.GetHostAddresses(_uri.Host)), budget, ct,
+            $"DNS 解析超时（{_uri.Host}，{budget} ms）", AbortSocket).ConfigureAwait(false);
+
+        if (addresses == null || addresses.Length == 0)
+            throw new WebSocketException($"DNS 未解析出任何地址：{_uri.Host}");
+
+        Exception? last = null;
+        foreach (IPAddress addr in addresses)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            int attempt = budget;
+            if (budget > 0)
+            {
+                int remaining = budget - (int)sw.ElapsedMilliseconds;
+                if (remaining <= 0) break;
+                // 单地址上限 5 秒：别让一个黑洞地址吃掉整个预算，否则永远轮不到下一个
+                attempt = Math.Min(remaining, 5_000);
+            }
+
+            var tcp = new TcpClient(addr.AddressFamily);
+            _tcp = tcp;     // 交给 AbortSocket 统一打断
+            try
+            {
+                await WithTimeoutAsync(tcp.ConnectAsync(addr, port), attempt, ct,
+                    $"TCP 连接超时（{addr}:{port}，{attempt} ms）", AbortSocket).ConfigureAwait(false);
+                return;
+            }
+            catch (Exception ex)
+            {
+                last = ex;
+                try { tcp.Dispose(); } catch { /* 忽略 */ }
+                if (ReferenceEquals(_tcp, tcp)) _tcp = null;
+                if (ct.IsCancellationRequested) throw;
+            }
+        }
+
+        throw last ?? new WebSocketException(
+            $"无法连接到 {_uri.Host}:{port}（已尝试 {addresses.Length} 个地址）");
+    }
+
     public async Task ConnectAsync(CancellationToken ct = default)
     {
         if (State != WebSocketState.New) throw new InvalidOperationException("只能在 New 状态连接");
@@ -298,36 +443,41 @@ public sealed class WebSocket : IDisposable
 
         try
         {
-            int port = _uri.IsDefaultPort ? (_uri.Scheme == "wss" ? 443 : 80) : _uri.Port;
-            _tcp = new TcpClient();
-
-            // net472 的 TcpClient.ConnectAsync 既不接受 CancellationToken 也没有超时：
-            // 只能与 Task.Delay 竞争，超时后关闭 socket 让阻塞中的 connect 立刻失败。
-            await WithTimeoutAsync(_tcp.ConnectAsync(_uri.Host, port), ConnectTimeout, ct,
-                $"TCP 连接超时（{_uri.Host}:{port}，{ConnectTimeout} ms）", AbortSocket).ConfigureAwait(false);
-            ct.ThrowIfCancellationRequested();
-
-            Stream raw = _tcp.GetStream();
-            if (IsSecure)
+            if (_externalStream != null)
             {
-                var client = new AlpnTlsClient(_uri.Host, SslConfiguration.ApplicationProtocols, SslConfiguration.CheckCertificateRevocation);
-                var tls = new TlsClientProtocol(raw);
-                // BC 2.7.0 的 Stream 属性返回内部字段 m_tlsStream，它在 CompleteHandshake() 中才创建。
-                // 不能在握手前读取并缓存——那会永远拿到 null，导致写 Upgrade 请求时空引用。
-                // 保存协议对象本身，供握手超时时强制中断阻塞读。
-                _tlsProtocol = tls;
-                // BC 的握手是同步阻塞的，放线程池执行；同样用超时 + 关 socket 兜底，
-                // 否则对端半开时会永久挂在这里（P0-2）。
-                await WithTimeoutAsync(Task.Run(() => tls.Connect(client)), HandshakeTimeout, ct,
-                    $"TLS 握手超时（{HandshakeTimeout} ms）", AbortSocket).ConfigureAwait(false);
-                // 握手成功后重新读取：此时 m_tlsStream 才真正存在。
-                _tls = tls.Stream ?? throw new WebSocketException("TLS 握手完成但未取得应用层流（BouncyCastle Stream 为空）");
-                Negotiated = $"TLS (BouncyCastle) alpn={string.Join(",", SslConfiguration.ApplicationProtocols)}";
+                // 外部流：TCP/TLS 都由调用方完成，这里只做 Upgrade 握手
+                _tls = _externalStream;
+                Negotiated = IsSecure ? "外部流（TLS 由调用方完成）" : "外部流（明文，由调用方提供）";
             }
             else
             {
-                _tls = raw;
-                Negotiated = "明文（无 TLS）";
+                int port = _uri.IsDefaultPort ? (_uri.Scheme == "wss" ? 443 : 80) : _uri.Port;
+                await ConnectTcpAsync(port, ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+
+                Stream raw = _tcp!.GetStream();
+                if (IsSecure)
+                {
+                    var client = new AlpnTlsClient(_uri.Host, SslConfiguration.ApplicationProtocols,
+                        SslConfiguration.CheckCertificateRevocation, SslConfiguration.RemoteCertificateValidationCallback);
+                    var tls = new TlsClientProtocol(raw);
+                    // BC 2.7.0 的 Stream 属性返回内部字段 m_tlsStream，它在 CompleteHandshake() 中才创建。
+                    // 不能在握手前读取并缓存——那会永远拿到 null，导致写 Upgrade 请求时空引用。
+                    // 保存协议对象本身，供握手超时时强制中断阻塞读。
+                    _tlsProtocol = tls;
+                    // BC 的握手是同步阻塞的，放线程池执行；同样用超时 + 关 socket 兜底，
+                    // 否则对端半开时会永久挂在这里（P0-2）。
+                    await WithTimeoutAsync(Task.Run(() => tls.Connect(client)), HandshakeTimeout, ct,
+                        $"TLS 握手超时（{HandshakeTimeout} ms）", AbortSocket).ConfigureAwait(false);
+                    // 握手成功后重新读取：此时 m_tlsStream 才真正存在。
+                    _tls = tls.Stream ?? throw new WebSocketException("TLS 握手完成但未取得应用层流（BouncyCastle Stream 为空）");
+                    Negotiated = $"TLS (BouncyCastle) alpn={string.Join(",", SslConfiguration.ApplicationProtocols)}";
+                }
+                else
+                {
+                    _tls = raw;
+                    Negotiated = "明文（无 TLS）";
+                }
             }
             Stream ssl = _tls ?? throw new WebSocketException("传输流不可用：TLS 握手后未取得有效流");
 
@@ -344,7 +494,8 @@ public sealed class WebSocket : IDisposable
                 req.SetHeader("Sec-WebSocket-Protocol", string.Join(", ", _protocols));
             // 明确要求 server_no_context_takeover：本实现按「每条消息」新建 inflater（BCL 没有
             // 可跨消息复用的增量 inflate），若服务端保留窗口，跨消息回溯引用就会解不出来。
-            req.SetHeader("Sec-WebSocket-Extensions", "permessage-deflate; client_max_window_bits; server_no_context_takeover");
+            if (CompressionEnabled)
+                req.SetHeader("Sec-WebSocket-Extensions", "permessage-deflate; client_max_window_bits; server_no_context_takeover");
             req.SetHeader("Accept-Language", "zh-CN,zh;q=0.9");
             req.SetHeader("Accept-Encoding", "gzip, deflate, br, zstd");
             foreach (var (k, v) in _customHeaders) req.SetHeader(k, v);
@@ -357,6 +508,8 @@ public sealed class WebSocket : IDisposable
             // 所以必须用超时兜底，超时即关 socket 打断阻塞读。
             var (resp, rest) = await WithTimeoutAsync(ReadResponseHeadAsync(ssl, ct), HandshakeTimeout, ct,
                 $"等待 Upgrade 响应超时（{HandshakeTimeout} ms）", AbortSocket).ConfigureAwait(false);
+            // 先保存响应头：即便随后因 403 或校验失败抛异常，调用方仍能拿到诊断信息
+            ResponseHeaders = resp.Headers;
             if (resp.StatusCode != 101)
                 throw new WebSocketException($"Upgrade 失败：HTTP {resp.StatusCode} {resp.StatusText}");
 
@@ -379,6 +532,7 @@ public sealed class WebSocket : IDisposable
             _buffered = new BufferedReadStream(ssl, rest, ReceiveBufferSize);
 
             ParseExtensions(resp["Sec-WebSocket-Extensions"]);
+            ParseSubProtocol(resp["Sec-WebSocket-Protocol"]);
 
             State = WebSocketState.Open;
             RaiseOpen();
@@ -460,6 +614,11 @@ public sealed class WebSocket : IDisposable
         DeflateServerNoContextTakeover = false;
         if (string.IsNullOrWhiteSpace(header)) return;
 
+        // 没请求扩展却收到扩展：RFC 6455 §9.1 要求客户端让握手失败，不能默默接受
+        if (!CompressionEnabled)
+            throw new WebSocketException(CloseStatusCode.MandatoryExtension,
+                $"已禁用压缩，但服务端返回了扩展：{header!.Trim()}");
+
         bool seenDeflate = false;
         foreach (string part in header!.Split(','))
         {
@@ -509,6 +668,34 @@ public sealed class WebSocket : IDisposable
         }
     }
 
+    /// <summary>
+    /// 校验 Sec-WebSocket-Protocol：只能回一个、且必须是我们请求过的。
+    /// RFC 6455 §4.1 要求客户端在服务端返回未请求的子协议时让握手失败，
+    /// 否则上层会拿错误的协议语义去解析数据。
+    /// </summary>
+    private void ParseSubProtocol(string? header)
+    {
+        SubProtocol = null;
+        if (string.IsNullOrWhiteSpace(header)) return;
+
+        string value = header!.Trim();
+        if (value.IndexOf(',') >= 0)
+            throw new WebSocketException(CloseStatusCode.ProtocolError,
+                $"握手响应只能返回一个子协议，实际为：{value}");
+
+        bool requested = false;
+        foreach (string p in _protocols)
+            if (p.Equals(value, StringComparison.Ordinal)) { requested = true; break; }
+
+        if (!requested)
+            throw new WebSocketException(CloseStatusCode.ProtocolError,
+                _protocols.Length == 0
+                    ? $"未请求任何子协议，服务端却返回了：{value}"
+                    : $"服务端返回了未请求的子协议：{value}");
+
+        SubProtocol = value;
+    }
+
     /// <summary>释放传输层资源（幂等，不抛异常）。</summary>
     private void TearDown()
     {
@@ -523,6 +710,11 @@ public sealed class WebSocket : IDisposable
         // 握手失败时应用层流还未创建，协议对象需要单独关闭，避免底层流泄漏（P0-2）
         if (protocol != null) { try { protocol.Close(); } catch { /* 忽略 */ } }
         if (tcp != null) { try { tcp.Dispose(); } catch { /* 忽略 */ } }
+        // 外部流：Connect 之前 _tls 还没接管它，这里兜底释放，避免 CreateFromStream 后直接 Dispose 泄漏
+        if (_externalStream != null && !ReferenceEquals(tls, _externalStream))
+        {
+            try { _externalStream.Dispose(); } catch { /* 忽略 */ }
+        }
     }
 
     /// <summary>
@@ -533,10 +725,16 @@ public sealed class WebSocket : IDisposable
     {
         if (Interlocked.Exchange(ref _closeNotified, 1) != 0) return;
         State = WebSocketState.Closed;
+        // 先放行等待者，再跑用户回调：回调里阻塞也不会把 CloseAsync 的等待拖住
+        _closedTcs.TrySetResult(true);
         RaiseClose(code, reason, wasClean);
     }
 
     private int _reportingError;
+
+    // 「当前线程正在跑接收回调」的线程静态标记。CloseAsync 若在 OnMessage/Traffic 里被调用，
+    // 接收锁被自己持有，等对端 Close 只会卡到超时，必须直接跳过等待。
+    [ThreadStatic] private static bool _inReceiveCallback;
 
     /// <summary>
     /// 事件处理器抛异常时的统一出口：转成 OnError，绝不让异常冒泡回接收/发送路径。
@@ -586,8 +784,11 @@ public sealed class WebSocket : IDisposable
 
     private void InvokeMessage(EventHandler<MessageEventArgs> h, byte[] data, bool isText)
     {
+        bool prev = _inReceiveCallback;
+        _inReceiveCallback = true;
         try { h(this, new MessageEventArgs(data, isText)); }
         catch (Exception ex) { ReportHandlerError(nameof(OnMessage), ex); }
+        finally { _inReceiveCallback = prev; }
     }
 
     private void RaiseError(Exception ex, string? message = null)
@@ -604,10 +805,17 @@ public sealed class WebSocket : IDisposable
     /// 入站 DATA 传的是解压/重组后的应用数据（与 ReceiveAsync 返回值一致），
     /// 不是 WebSocket 帧里 permessage-deflate 压缩后的原始字节。
     /// </summary>
-    private void RaiseTraffic(string direction, string label, byte[] data)
+    /// <param name="inReceive">是否在接收线程上、且持有接收锁时调用（用于避免回调内 CloseAsync 自我等待）。</param>
+    private void RaiseTraffic(string direction, string label, byte[] data, bool inReceive = false)
     {
         var h = Traffic;
-        if (h != null) InvokeTraffic(h, direction, label, data);
+        if (h == null) return;
+
+        // 只在真正的接收回调上打标：线程静态，await 前后不会跨线程残留
+        bool prev = _inReceiveCallback;
+        if (inReceive) _inReceiveCallback = true;
+        try { InvokeTraffic(h, direction, label, data); }
+        finally { if (inReceive) _inReceiveCallback = prev; }
     }
 
     private void InvokeTraffic(Action<string, string, byte[]> h, string direction, string label, byte[] data)
@@ -713,19 +921,45 @@ public sealed class WebSocket : IDisposable
 
     // ── 发送 ──
     public Task SendAsync(byte[] data, CancellationToken ct = default) =>
-        SendAsync(data, "TEXT", ct);
+        SendDataAsync(Opcode.Text, data, "TEXT", ct);
 
     /// <summary>发送时对 Traffic 显示层指定标签（如 AUTH / SUB）。</summary>
-    public async Task SendAsync(byte[] data, string label, CancellationToken ct = default)
+    public Task SendAsync(byte[] data, string label, CancellationToken ct = default) =>
+        SendDataAsync(Opcode.Text, data, label, ct);
+
+    public Task SendAsync(string data, CancellationToken ct = default)
     {
-        EnsureOpen();
-        var frame = WebSocketFrame.CreateText(data, true);
-        RaiseTraffic(">>>", label, data);
-        await WriteFrameAsync(frame, ct).ConfigureAwait(false);
+        if (data == null) throw new ArgumentNullException(nameof(data));
+        return SendDataAsync(Opcode.Text, Encoding.UTF8.GetBytes(data), "TEXT", ct);
     }
 
-    public Task SendAsync(string data, CancellationToken ct = default) =>
-        SendAsync(Encoding.UTF8.GetBytes(data), ct);
+    /// <summary>发送二进制消息（opcode = 0x2）。</summary>
+    public Task SendBinaryAsync(byte[] data, CancellationToken ct = default) =>
+        SendDataAsync(Opcode.Binary, data, "BINARY", ct);
+
+    /// <summary>发送二进制消息，label 用于 Traffic 回调显示。</summary>
+    public Task SendBinaryAsync(byte[] data, string label, CancellationToken ct = default) =>
+        SendDataAsync(Opcode.Binary, data, label, ct);
+
+    /// <summary>同步发送二进制消息。会阻塞调用线程。</summary>
+    public void SendBinary(byte[] data, CancellationToken ct = default) =>
+        SendBinaryAsync(data, ct).GetAwaiter().GetResult();
+
+    /// <summary>同步发送二进制消息，label 用于 Traffic 回调显示。</summary>
+    public void SendBinary(byte[] data, string label, CancellationToken ct = default) =>
+        SendBinaryAsync(data, label, ct).GetAwaiter().GetResult();
+
+    private async Task SendDataAsync(Opcode opcode, byte[] data, string label, CancellationToken ct)
+    {
+        if (data == null) throw new ArgumentNullException(nameof(data));
+        EnsureOpen();
+        var frame = opcode == Opcode.Binary
+            ? WebSocketFrame.CreateBinary(data, true)
+            : WebSocketFrame.CreateText(data, true);
+        RaiseTraffic(">>>", label, data);
+        await WriteFrameAsync(frame, ct).ConfigureAwait(false);
+        Interlocked.Increment(ref _messagesSent);
+    }
 
     public async Task PingAsync(CancellationToken ct = default)
     {
@@ -769,6 +1003,8 @@ public sealed class WebSocket : IDisposable
                 var s = _tls ?? throw new InvalidOperationException("连接已关闭");
                 await s.WriteAsync(bytes, 0, bytes.Length, ct).ConfigureAwait(false);
                 await s.FlushAsync(ct).ConfigureAwait(false);
+                Interlocked.Increment(ref _framesSent);
+                Interlocked.Add(ref _bytesSent, bytes.Length);
                 return true;
             }
             catch (Exception) when (armGuard)
@@ -891,8 +1127,9 @@ public sealed class WebSocket : IDisposable
                     {
                         // 未压缩帧直接返回解析器给的数组，零拷贝；压缩帧才解压
                         byte[] msg = compressed ? Inflate(payload, payload.Length) : payload;
-                        RaiseTraffic("<<<", "DATA", msg);
+                        RaiseTraffic("<<<", "DATA", msg, inReceive: true);
                         RaiseMessage(msg, opcode == Opcode.Text);
+                        Interlocked.Increment(ref _messagesReceived);
                         return msg;
                     }
                     // 压缩上下文按「消息」生效：首帧的 rsv1 只代表整条消息压缩，
@@ -907,24 +1144,25 @@ public sealed class WebSocket : IDisposable
                     if (isFinal)
                     {
                         byte[] whole = EndFragment(out bool isText);
-                        RaiseTraffic("<<<", "DATA", whole);
+                        RaiseTraffic("<<<", "DATA", whole, inReceive: true);
                         RaiseMessage(whole, isText);
+                        Interlocked.Increment(ref _messagesReceived);
                         return whole;
                     }
                     break;
 
                 case Opcode.Ping:
-                    RaiseTraffic("<<<", "PING", payload);
+                    RaiseTraffic("<<<", "PING", payload, inReceive: true);
                     // 回 pong 是控制帧：若发送锁被业务发送占用超过 ControlFrameTimeout，宁可不回也不阻塞收包
                     await WriteFrameAsync(WebSocketFrame.CreatePong(payload), ct, dropIfBusy: true).ConfigureAwait(false);
                     break;
 
                 case Opcode.Pong:
-                    RaiseTraffic("<<<", "PONG", payload);
+                    RaiseTraffic("<<<", "PONG", payload, inReceive: true);
                     break;
 
                 case Opcode.Close:
-                    RaiseTraffic("<<<", "CLOSE", payload);
+                    RaiseTraffic("<<<", "CLOSE", payload, inReceive: true);
                     if (payload.Length == 1)
                         throw new WebSocketException(CloseStatusCode.ProtocolError, "Close 帧载荷不能只有 1 字节");
                     ushort code = payload.Length >= 2 ? BinaryUtil.ReadUInt16BE(payload) : (ushort)CloseStatusCode.NoStatus;
@@ -955,11 +1193,26 @@ public sealed class WebSocket : IDisposable
             }
             return null;
         }
-        catch (Exception)
+        catch (Exception ex)
         {
-            // 超时/取消会让 AbortSocket 打断底层阻塞读，这里把结果转成对应异常；
-            // 其他异常（协议错误、解压失败等）保持原样由 ReceiveLoopAsync 处理。
+            // 超时/取消会让 AbortSocket 打断底层阻塞读，这里把结果转成对应异常
+            // （该分支内部已经 TearDown + 通知关闭，然后直接抛出，不会走到下面）
             ThrowIoInterrupted(isReceive: true, ReceiveTimeout, ct, _recvGuard);
+
+            // 其余都是终止性异常：协议错误 1002、非法数据 1007、超长 1009 等。
+            // 必须在这里收尾——直接调用 ReceiveAsync 的调用方不会经过 ReceiveLoopAsync 的清理路径，
+            // 否则对象会停在 Open、socket 与分片缓冲都留着，下一次 ReceiveAsync 还在坏流上继续读。
+            // 本地主动关闭（CloseAsync/Dispose）不在此通知，由发起方用真实 code/reason 通知。
+            if (Volatile.Read(ref _closeIntent) == 0)
+            {
+                var code = (ex as WebSocketException)?.Code ?? CloseStatusCode.Abnormal;
+                // 尽力让对端看到关闭原因；1006 等保留码不能出现在帧里
+                if (IsValidCloseCode((ushort)code))
+                    await TrySendCloseFrameAsync((ushort)code).ConfigureAwait(false);
+                TearDown();
+                ResetFragments();
+                NotifyClose((ushort)code, ex.Message, false);
+            }
             throw;
         }
         finally
@@ -1020,6 +1273,9 @@ public sealed class WebSocket : IDisposable
 
         var frame = await WebSocketFrame.ReadFrameAsync(source, _frameScratch, MaxFrameLength, ct).ConfigureAwait(false);
 
+        Interlocked.Increment(ref _framesReceived);
+        Interlocked.Add(ref _bytesReceived, frame.Payload.Length + FrameHeaderLength(frame.Payload.Length));
+
         // 没协商 permessage-deflate 却收到 rsv1=1，属于协议错误，不能硬解压
         if (frame.Compressed && Compression != CompressionMethod.Deflate)
             throw new WebSocketException(CloseStatusCode.ProtocolError, "收到 rsv1=1 的帧，但未协商 permessage-deflate");
@@ -1030,6 +1286,10 @@ public sealed class WebSocket : IDisposable
     }
 
     private static readonly byte[] DeflateTail = { 0x00, 0x00, 0xFF, 0xFF };
+
+    /// <summary>服务端帧不带掩码，帧头就是 2 字节 + 扩展长度（126→2 字节，127→8 字节）。</summary>
+    private static int FrameHeaderLength(int payloadLen) =>
+        2 + (payloadLen < 126 ? 0 : payloadLen <= 0xFFFF ? 2 : 8);
 
     /// <summary>
     /// permessage-deflate 解压：输入是「整条消息」的压缩字节，补回 00 00 FF FF 后用 raw deflate 还原。
@@ -1082,6 +1342,20 @@ public sealed class WebSocket : IDisposable
     {
         if (State == WebSocketState.Closed) return;
 
+        // 出站同样受 RFC 6455 §7.4 约束：1004/1005/1006/1015 等保留码不得出现在帧里。
+        // 控制帧载荷上限 125 字节 = 2 字节状态码 + ≤123 字节原因。
+        if (!IsValidCloseCode((ushort)code))
+            throw new ArgumentOutOfRangeException(nameof(code), code,
+                "关闭码必须是 1000-1003、1007-1014 或 3000-4999（1004/1005/1006/1015 为保留码）");
+        if (reason == null) throw new ArgumentNullException(nameof(reason));
+        int reasonBytes = Encoding.UTF8.GetByteCount(reason);
+        if (reasonBytes > 123)
+            throw new ArgumentException($"关闭原因最多 123 字节（UTF-8），当前 {reasonBytes} 字节", nameof(reason));
+
+        // 在入口处捕获：若本次调用来自 OnMessage/Traffic 回调，接收锁由自己这一侧持有，
+        // 等对端 Close 只会卡到超时。await 之后 continuation 会换线程，那时再查标记就晚了。
+        bool fromReceiveCallback = _inReceiveCallback;
+
         // 先写入本地关闭参数，再声明「本地主动关闭」、再关 socket：
         // 这样接收循环随后失败时读到的是同一组 code/reason，不会用 Normal/"" 抢占 OnClose
         _localCloseCode = (ushort)code;
@@ -1100,10 +1374,60 @@ public sealed class WebSocket : IDisposable
         catch { /* 忽略：对端可能已经断开 */ }
         finally
         {
+            // 等对端回 Close 再释放 socket，否则对端常因 RST 读不到关闭帧，把这侧记成异常断开
+            if (WaitForPeerClose && !fromReceiveCallback) await WaitPeerCloseAsync().ConfigureAwait(false);
+
             TearDown();     // 无论 Close 帧是否写出，TLS 流与 socket 都必须释放（P0-2）
             ResetFragments();
             // 本地关闭同样要通知订阅方，否则依赖 OnClose 做清理的调用方永远等不到（P1-8）
             NotifyClose(_localCloseCode, _localCloseReason, _localCloseWasClean);
+        }
+    }
+
+    /// <summary>
+    /// 等对端回 Close 帧，整体受 <see cref="CloseTimeout"/> 约束。
+    /// 已有接收者在读时只等它的关闭通知（不能抢锁，否则会把接收循环卡住）；
+    /// 没有接收者时自己把剩余帧读掉，数据帧直接丢弃。
+    /// </summary>
+    private async Task WaitPeerCloseAsync()
+    {
+        if (CloseTimeout <= 0) return;
+
+        // 在 OnMessage/Traffic 回调里被调用：接收锁由本线程持有，等对端 Close 只会卡到超时
+        if (_inReceiveCallback) return;
+
+        if (_receiveLock.CurrentCount == 0)
+        {
+            using var cts = new CancellationTokenSource();
+            var delay = Task.Delay(CloseTimeout, cts.Token);
+            await Task.WhenAny(_closedTcs.Task, delay).ConfigureAwait(false);
+            cts.Cancel();     // 通知先到时取消计时器，别让它挂到超时
+            return;
+        }
+
+        // 拿不到锁说明刚好有接收者进场，交给它处理
+        if (!await _receiveLock.WaitAsync(0).ConfigureAwait(false)) return;
+
+        using var timeoutCts = new CancellationTokenSource();
+        timeoutCts.CancelAfter(CloseTimeout);
+        // net472 的 ReadAsync 不响应 ct：超时必须靠关 socket 打断，否则会永久挂在这里
+        using var reg = timeoutCts.Token.Register(static s => ((WebSocket)s!).AbortSocket(), this);
+        try
+        {
+            while (!timeoutCts.IsCancellationRequested)
+            {
+                var frame = await ReadFrameAsync(timeoutCts.Token).ConfigureAwait(false);
+                if (frame.Opcode == Opcode.Close) return;
+                // 关闭过程中的数据/控制帧直接丢弃：不再回 pong，也不再触发 OnMessage
+            }
+        }
+        catch
+        {
+            // 超时、对端直接断链、或已被 TearDown：Close 帧已尽力送出，继续统一收尾
+        }
+        finally
+        {
+            _receiveLock.Release();
         }
     }
 

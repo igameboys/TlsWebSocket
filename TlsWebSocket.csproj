@@ -10,13 +10,16 @@
 
     <!-- NuGet 包元数据 -->
     <PackageId>TlsWebSocket</PackageId>
-    <Version>1.0.2</Version>
+    <Version>1.1.0</Version>
     <Authors>Wujindong</Authors>
     <Title>TlsWebSocket - ALPN WebSocket Client for .NET Framework 4.7.2</Title>
-    <Description>精简的 WebSocket 客户端类库，结构仿照 websocket-sharp。传输层使用 TcpClient + BouncyCastle TLS 并显式协商 ALPN=http/1.1，解决 .NET Framework 4.7.2 上 ClientWebSocket / SslStream 因缺少 ALPN 被 Cloudflare 403 的问题。支持 permessage-deflate 压缩、同步/异步 API、证书链校验。</Description>
+    <Description>精简的 WebSocket 客户端类库，结构仿照 websocket-sharp。传输层使用 TcpClient + BouncyCastle TLS 并显式协商 ALPN=http/1.1，解决 .NET Framework 4.7.2 上 ClientWebSocket / SslStream 因缺少 ALPN 被 Cloudflare 403 的问题。支持 permessage-deflate 压缩、文本/二进制帧、子协议协商、自定义证书校验、完整关闭握手、同步/异步 API 与收发统计。</Description>
     <PackageTags>websocket;tls;alpn;bouncycastle;net472;cloudflare;client</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/igameboys/TlsWebSocket</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/igameboys/TlsWebSocket.git</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
 
     <!-- 符号包：发布到 nuget.org 时一同推送，便于调试 -->
     <IncludeSymbols>true</IncludeSymbols>

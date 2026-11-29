@@ -1,5 +1,3 @@
-using System.Text;
-
 namespace TlsWebSocket;
 
 /// <summary>HTTP Upgrade 响应（握手响应）。</summary>
@@ -31,11 +29,21 @@ internal sealed class HttpResponse
         {
             int colon = lines[i].IndexOf(':');
             if (colon <= 0) continue;
-            resp._headers[lines[i][..colon].Trim()] = lines[i][(colon + 1)..].Trim();
+            string name = lines[i][..colon].Trim();
+            string value = lines[i][(colon + 1)..].Trim();
+            // 同名头可能出现多次（Sec-WebSocket-Extensions、Set-Cookie 等）：
+            // 按 RFC 7230 §3.2.2 用 ", " 合并，而不是让后一条覆盖前一条
+            if (resp._headers.TryGetValue(name, out string? existing))
+                resp._headers[name] = existing + ", " + value;
+            else
+                resp._headers[name] = value;
         }
         return resp;
     }
 
     private readonly Dictionary<string, string> _headers = new(StringComparer.OrdinalIgnoreCase);
     internal string? this[string name] => _headers.TryGetValue(name, out var v) ? v : null;
+
+    /// <summary>全部响应头（大小写不敏感，重复头已按 ", " 合并）。</summary>
+    internal IReadOnlyDictionary<string, string> Headers => _headers;
 }

@@ -1,5 +1,5 @@
-using System.Text;
 using Org.BouncyCastle.Tls;
+using System.Net.Security;
 using TlsWebSocket.Net;
 
 namespace TlsWebSocket;
@@ -14,8 +14,10 @@ internal sealed class AlpnTlsClient : DefaultTlsClient
     private readonly string _host;
     private readonly IReadOnlyList<string> _protocols;
     private readonly bool _checkRevocation;
+    private readonly RemoteCertificateValidationCallback? _validator;
 
-    public AlpnTlsClient(string host, IReadOnlyList<string> protocols, bool checkRevocation = false)
+    public AlpnTlsClient(string host, IReadOnlyList<string> protocols, bool checkRevocation = false,
+        RemoteCertificateValidationCallback? validator = null)
         : base(new Org.BouncyCastle.Tls.Crypto.Impl.BC.BcTlsCrypto())
     {
         _host = host;
@@ -23,6 +25,7 @@ internal sealed class AlpnTlsClient : DefaultTlsClient
             ? protocols
             : new[] { "http/1.1" };
         _checkRevocation = checkRevocation;
+        _validator = validator;
     }
 
     public override IDictionary<int, byte[]> GetClientExtensions()
@@ -52,18 +55,20 @@ internal sealed class AlpnTlsClient : DefaultTlsClient
     }
 
     /// <summary>AbstractTlsClient 要求实现：提供服务端证书校验逻辑。</summary>
-    public override TlsAuthentication GetAuthentication() => new ValidatingAuthentication(_host, _checkRevocation);
+    public override TlsAuthentication GetAuthentication() => new ValidatingAuthentication(_host, _checkRevocation, _validator);
 
     // ── 证书校验 ──
     private sealed class ValidatingAuthentication : TlsAuthentication
     {
         private readonly string _host;
         private readonly bool _checkRevocation;
+        private readonly RemoteCertificateValidationCallback? _validator;
 
-        public ValidatingAuthentication(string host, bool checkRevocation)
+        public ValidatingAuthentication(string host, bool checkRevocation, RemoteCertificateValidationCallback? validator)
         {
             _host = host;
             _checkRevocation = checkRevocation;
+            _validator = validator;
         }
 
         public TlsCredentials GetClientCredentials(CertificateRequest certificateRequest) => null!;
@@ -83,7 +88,7 @@ internal sealed class AlpnTlsClient : DefaultTlsClient
             for (int i = 0; i < list.Length; i++)
                 der[i] = list[i].GetEncoded();
 
-            ServerCertificateValidator.Validate(der, _host, _checkRevocation);
+            ServerCertificateValidator.Validate(der, _host, _checkRevocation, _validator);
         }
     }
 }

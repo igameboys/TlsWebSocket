@@ -1,6 +1,7 @@
-using System.Net;
-using System.Security.Cryptography.X509Certificates;
 using Org.BouncyCastle.Tls;
+using System.Net;
+using System.Net.Security;
+using System.Security.Cryptography.X509Certificates;
 
 namespace TlsWebSocket.Net;
 
@@ -21,7 +22,12 @@ internal static class ServerCertificateValidator
     private const byte TagIpAddress = 0x87;    // GeneralName [7] iPAddress (OCTET STRING)
 
     /// <summary>校验整条证书链与主机名；失败抛 TlsFatalAlert 让握手终止。</summary>
-    internal static void Validate(byte[][] chainDer, string host, bool checkRevocation)
+    /// <param name="validator">
+    /// 调用方提供的自定义校验回调。为 null 时使用内置严格规则；不为 null 时先算出
+    /// <see cref="SslPolicyErrors"/> 再交给回调裁决（自签/私有 CA/证书固定场景）。
+    /// </param>
+    internal static void Validate(byte[][] chainDer, string host, bool checkRevocation,
+        RemoteCertificateValidationCallback? validator = null)
     {
         if (chainDer == null || chainDer.Length == 0)
             throw new TlsFatalAlert(AlertCodes.BadCertificate);
@@ -39,7 +45,9 @@ internal static class ServerCertificateValidator
             X509Certificate2 leaf = certs[0];
 
             // 1) 主机名（先做，最便宜的失败路径）
-            if (!MatchesHostname(leaf, host))
+            bool nameOk = MatchesHostname(leaf, host);
+            // 没有自定义回调时提前失败；有回调时必须继续算链，把完整错误集交给它
+            if (!nameOk && validator == null)
                 throw new TlsFatalAlert(AlertCodes.BadCertificate);
 
             // 2) 证书链：叶子 + 服务端下发的中间证书
@@ -50,7 +58,21 @@ internal static class ServerCertificateValidator
             for (int i = 1; i < certs.Count; i++)
                 chain.ChainPolicy.ExtraStore.Add(certs[i]);
 
-            if (!chain.Build(leaf))
+            bool chainOk = chain.Build(leaf);
+
+            if (validator != null)
+            {
+                var errors = SslPolicyErrors.None;
+                if (!nameOk) errors |= SslPolicyErrors.RemoteCertificateNameMismatch;
+                if (!chainOk) errors |= SslPolicyErrors.RemoteCertificateChainErrors;
+
+                // 回调是最终裁决：即使 errors 非 None，返回 true 也放行
+                if (!validator(null, leaf, chain, errors))
+                    throw new TlsFatalAlert(AlertCodes.BadCertificate);
+                return;
+            }
+
+            if (!chainOk)
                 throw new TlsFatalAlert(AlertCodes.UnknownCa);
         }
         finally

@@ -1,3 +1,4 @@
+using System.Net.Security;
 using System.Security.Authentication;
 
 namespace TlsWebSocket.Net;
@@ -22,4 +23,15 @@ public sealed class ClientSslConfiguration
     /// WebSocket.Negotiated 只能回显此配置，不代表协商结果（P1-5）。
     /// </summary>
     public IReadOnlyList<string> ApplicationProtocols { get; set; } = ["http/1.1"];
+
+    /// <summary>
+    /// 自定义证书校验回调。为 null 时走内置严格校验（完整链 + 逐条 SAN + 通配符一级）；
+    /// 设置后由回调做最终裁决，用于自签证书、私有 CA、证书固定（pinning）等场景。
+    /// <para>
+    /// 回调的 <c>sender</c> 参数恒为 null（BouncyCastle 的 TLS 层没有对应的 SslStream 对象），
+    /// <c>chain</c> 是已完成构建的 X509Chain（可能构建失败，可通过 <c>ChainStatus</c> 查看原因），
+    /// <c>errors</c> 由内置校验结果换算而来。返回 true 即放行，false 会以 bad_certificate 终止握手。
+    /// </para>
+    /// </summary>
+    public RemoteCertificateValidationCallback? RemoteCertificateValidationCallback { get; set; }
 }
