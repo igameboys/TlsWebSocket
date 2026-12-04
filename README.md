@@ -1,5 +1,388 @@
 # TlsWebSocket
 
+**Language / 语言:** [English](#english) · [中文](#中文)
+
+---
+
+# English
+
+A lightweight WebSocket client for **.NET Framework 4.7.2+** and **.NET Standard 2.0**. The transport layer uses `TcpClient` + BouncyCastle TLS and explicitly negotiates `ALPN = http/1.1` during the handshake, which solves the problem where `ClientWebSocket` / `SslStream` is rejected with **403** by CDNs such as Cloudflare due to missing ALPN. The API structure is modeled after [websocket-sharp](https://github.com/sta/websocket-sharp) for a gentle learning curve; it is a pure managed implementation whose only third-party dependency is `BouncyCastle.Cryptography`.
+
+```csharp
+var ws = new WebSocket("wss://example.com/socket");
+ws.OnMessage += (s, e) => Console.WriteLine(e.Data);
+await ws.ConnectAsync();
+await ws.SendAsync("{\"op\":\"subscribe\"}");
+```
+
+---
+
+## Table of Contents
+
+- [Why It Exists](#why-it-exists)
+- [Key Features](#key-features)
+- [Use Cases](#use-cases)
+- [Installation](#installation)
+- [Quick Start](#quick-start)
+- [Core API](#core-api)
+- [Configuration](#configuration)
+- [Compatibility and Dependencies](#compatibility-and-dependencies)
+- [Important Notes](#important-notes)
+- [FAQ](#faq)
+- [License](#license)
+
+## Why It Exists
+
+| Approach | Problem |
+|---|---|
+| `ClientWebSocket` (net472) | The underlying `SslStream` does not send the ALPN extension; some CDNs return 403 directly |
+| Manual `SslStream` handshake | .NET Framework 4.7.2's `SslStream` has no ALPN API, so it cannot be added |
+| **TlsWebSocket** | Uses BouncyCastle's TLS implementation to explicitly negotiate `http/1.1`, while keeping the websocket-sharp-style API |
+
+## Key Features
+
+- **ALPN negotiation**: Includes `ALPN=http/1.1` and SNI during the handshake; the protocol list is configurable.
+- **Certificate validation**: Full certificate chain (including intermediates sent by the server) + per-entry SAN comparison; wildcards match a single label; falls back to CN when no SAN is present; a custom validation callback can be plugged in for self-signed certs, private CAs, or certificate pinning.
+- **Mutual TLS (mTLS)**: Configure client certificates through `SslConfiguration.ClientCertificates`; responds to the server's `CertificateRequest` during the handshake. Supports RSA (PKCS#1 v1.5 / PSS) and ECDSA private keys, and **does not export private key parameters**, so non-exportable keys in CNG/HSM work as well.
+- **Strict handshake validation**: All four items — status code 101, `Upgrade` / `Connection` tokens, `Sec-WebSocket-Accept`, and the subprotocol — are validated to prevent proxy hijacking and fake servers.
+- **permessage-deflate**: Automatically requests and parses the compression extension, decompressing per **message** rather than per **frame** (fragments are reassembled before inflate); inbound always follows the negotiated result, outbound compression must be explicitly enabled (`CompressOutbound`), and compression can be disabled entirely via `CompressionEnabled`.
+- **Fragmented message reassembly**: Correctly handles FIN/CONT sequences and reuses buffers across frames.
+- **Text and binary frames**: `SendAsync` sends text frames; `SendBinaryAsync` sends binary frames.
+- **External stream integration**: `CreateFromStream` can directly take over an already-connected stream (proxy tunnel, custom transport, test stub), skipping TCP/TLS setup.
+- **Complete close handshake**: An active close waits for the peer's Close frame before releasing the socket, so the peer does not record this side as an abnormal disconnect.
+- **Both synchronous and asynchronous APIs**: `Connect/Send/Ping/Close/Receive` and the corresponding `*Async` methods share the same semantics.
+- **Observability**: The `Traffic` callback reports each frame's label and bytes by direction; `Statistics` provides byte/frame/message counters; `ResponseHeaders` preserves the full handshake response headers (including CDN diagnostic headers).
+- **Robustness**:
+  - Concurrent sends from multiple threads are automatically serialized so frame bytes never interleave;
+  - The receive state machine is internally locked, so multiple receivers do not step on each other;
+  - `OnClose` is guaranteed to fire **exactly once** via `Interlocked`;
+  - Exceptions thrown by event handlers are converted to `OnError` and never interrupt the send/receive path;
+  - Protocol errors (1002/1007/1009) first try to send a Close frame with the matching code back to the peer, then clean up connection state;
+  - Frame/message length limits are checked **before** any buffer allocation, so malformed lengths only result in 1002/1009 instead of OOM;
+  - Connection, TLS handshake, waiting for 101, and close writes all have timeouts; on failure the socket and TLS stream are released.
+
+## Use Cases
+
+- Connect to `wss://` services from desktop/server programs on **.NET Framework 4.7.2+**, especially when the target site sits behind a CDN like Cloudflare that requires ALPN.
+- Private APIs, enterprise intranet gateways, and financial/IoT device channels where the server requires **client certificates** (mTLS).
+- Legacy code that needs synchronous blocking calls (console apps, Windows services, background threads).
+- Scenarios requiring visibility into every frame sent or received (market-data push, protocol debugging).
+- When you want a single-file-level client without heavy dependencies beyond `System.Net.WebSockets`.
+
+Not suitable for: implementing a WebSocket **server**, or needing HTTP proxy/redirect/cookie-jar support. On .NET Core / .NET 5+ this package can still be referenced (via the `netstandard2.0` asset), but those platforms have native ALPN support, so using the built-in `ClientWebSocket` is simpler.
+
+## Installation
+
+NuGet:
+
+```bash
+dotnet add package TlsWebSocket
+```
+
+```powershell
+Install-Package TlsWebSocket
+```
+
+Or reference in `packages.config` / `PackageReference`:
+
+```xml
+<PackageReference Include="TlsWebSocket" Version="1.2.1" />
+```
+
+> In legacy (non-SDK-style) `.csproj` projects, `dotnet add package` may not be available; add the `PackageReference` manually or upgrade the project to SDK style, otherwise the package may be restored but the DLL not referenced at compile time.
+
+## Quick Start
+
+### Async (recommended)
+
+```csharp
+using TlsWebSocket;
+
+var ws = new WebSocket("wss://example.com/socket", "zap-protocol-v2");
+
+// Custom handshake headers (Origin, User-Agent, etc.)
+ws.SetUserHeader("Origin", "https://example.com");
+ws.SetUserHeader("User-Agent", "MyApp/1.0");
+
+ws.OnOpen    += (s, e) => Console.WriteLine("Connected");
+ws.OnMessage += (s, e) => Console.WriteLine(e.IsText ? e.Data : $"Binary {e.RawData.Length} bytes");
+ws.OnError   += (s, e) => Console.WriteLine($"Error: {e.Message}");
+ws.OnClose   += (s, e) => Console.WriteLine($"Closed: {e.Code} {e.Reason} (clean={e.WasClean})");
+
+// Optional: show every frame sent/received (callback runs synchronously on the receive thread - do not block)
+ws.Traffic = (dir, label, bytes) => Console.WriteLine($"{dir} {label} {bytes.Length}");
+
+await ws.ConnectAsync();
+
+// Connection info and statistics
+Console.WriteLine(ws.Negotiated);                  // TLS (BouncyCastle) alpn=http/1.1
+Console.WriteLine(ws.SubProtocol ?? "-");          // subprotocol selected by the server
+Console.WriteLine(ws.ResponseHeaders["cf-ray"]);   // handshake response headers (readable even on failure)
+Console.WriteLine(ws.Statistics);                  // sent 128B/3f/2m, recv 4096B/12f/10m
+
+await ws.SendAsync("{\"op\":\"subscribe\"}");      // strings are sent as UTF-8
+await ws.SendAsync(payload, "AUTH");               // the second argument is only a label for Traffic
+await ws.SendBinaryAsync(payload);                 // binary frame (opcode 0x2)
+await ws.PingAsync();
+
+// Option 1: control the pace yourself
+byte[]? msg;
+while ((msg = await ws.ReceiveAsync()) != null)  // null means the server has closed
+{
+    // process msg
+}
+
+// Option 2: receive until close automatically (OnMessage fires for each message)
+// await ws.ReceiveLoopAsync();
+
+await ws.CloseAsync();                           // Normal(1000) by default
+```
+
+### Sync
+
+Suitable for console programs or dedicated background threads. All internal `await`s use `ConfigureAwait(false)`, so it will not deadlock on the UI thread, but it **blocks the calling thread**:
+
+```csharp
+ws.Connect();
+ws.Send("{\"op\":\"subscribe\"}");
+byte[]? msg = ws.Receive();      // null means the server has closed
+ws.Ping();
+ws.Close(CloseStatusCode.Normal, "bye");
+```
+
+### Close and Dispose
+
+```csharp
+using var ws = new WebSocket("wss://example.com/socket");
+await ws.ConnectAsync();
+// ...
+await ws.CloseAsync(CloseStatusCode.Normal, "done");
+// Dispose() is idempotent; if the connection is still Open/Closing, OnClose fires once with 1006
+```
+
+## Core API
+
+### Construction and Handshake
+
+| Member | Description |
+|---|---|
+| `new WebSocket(string url, params string[] protocols)` | `url` supports only `ws://` or `wss://`; `protocols` is written to `Sec-WebSocket-Protocol` |
+| `WebSocket.CreateFromStream(stream, host, pathAndQuery, isSecure, protocols)` | Takes over an **already-connected** stream, skips TCP/TLS setup and performs the Upgrade handshake directly (proxy tunnel, custom transport, test stub) |
+| `SetUserHeader(string name, string value)` | Appends a custom handshake header; values containing CR/LF are rejected and library-internal headers cannot be overridden |
+| `SslConfiguration` | TLS configuration, see below |
+
+Headers controlled internally by the library and **cannot** be overridden via `SetUserHeader`:
+`Host`, `Upgrade`, `Connection`, `Content-Length`, `Transfer-Encoding`, `Sec-WebSocket-Key`, `Sec-WebSocket-Version`, `Sec-WebSocket-Extensions`, `Sec-WebSocket-Protocol`.
+
+### Events
+
+| Event | Arguments | When it fires |
+|---|---|---|
+| `OnOpen` | `EventHandler` | After the handshake succeeds and the state becomes `Open` |
+| `OnMessage` | `MessageEventArgs` | When a complete message is received (fragments reassembled, decompressed) |
+| `OnError` | `ErrorEventArgs` | Connection/send/receive failure, or an exception thrown by an event handler |
+| `OnClose` | `CloseEventArgs` | Connection closed, **exactly once** (including local active close) |
+| `Traffic` | `Action<string,string,byte[]>` (property) | Every frame sent/received: `">>>"` / `"<<"` + label + bytes |
+
+`MessageEventArgs`: `IsText`, `RawData` (raw bytes), `Data` (UTF-8 text).
+`CloseEventArgs`: `Code`, `Reason`, `WasClean`. `ErrorEventArgs`: `Exception`, `Message`.
+
+### Methods
+
+| Async | Sync | Description |
+|---|---|---|
+| `ConnectAsync(CancellationToken)` | `Connect` | Establish TCP → TLS (ALPN) → Upgrade handshake |
+| `SendAsync(byte[], CancellationToken)` | `Send` | Send one message; `Traffic` label defaults to `TEXT` |
+| `SendAsync(byte[], string label, CancellationToken)` | `Send` | Send with a custom `Traffic` label, e.g. `AUTH` / `SUB` |
+| `SendAsync(string, CancellationToken)` | `Send` | Send a string encoded as UTF-8 |
+| `SendBinaryAsync(byte[], CancellationToken)` | `SendBinary` | Send a binary message (opcode `0x2`); `Traffic` label defaults to `BINARY` |
+| `SendBinaryAsync(byte[], string label, CancellationToken)` | `SendBinary` | Binary message with a custom label |
+| `PingAsync(CancellationToken)` | `Ping` | Send a Ping frame |
+| `ReceiveAsync(CancellationToken)` | `Receive` | Return one complete message; `null` means the server closed |
+| `ReceiveLoopAsync(CancellationToken)` | `ReceiveLoop` | Receive in a loop until closed/cancelled, firing `OnMessage` for each message |
+| `CloseAsync(CloseStatusCode, string reason, CancellationToken)` | `Close` | Send a Close frame and release the transport |
+| `Dispose()` | — | Idempotent release; an active connection fires `OnClose` once with 1006 |
+
+### Read-only Properties
+
+| Property | Description |
+|---|---|
+| `ReadyState` | `New` / `Connecting` / `Open` / `Closing` / `Closed` |
+| `IsOpen` | Whether the state is `Open` |
+| `IsSecure` | Whether the URL is `wss://` |
+| `Negotiated` | Connection description, e.g. `TLS (BouncyCastle) alpn=http/1.1` |
+| `SubProtocol` | Subprotocol finally selected by the server; `null` if none negotiated |
+| `ResponseHeaders` | Handshake response headers (read-only, duplicate names joined with `", "`); readable even on handshake failure |
+| `Statistics` | Send/receive counters snapshot: `BytesSent/Received`, `FramesSent/Received`, `MessagesSent/Received` |
+| `Compression` | `None` or `Deflate` (whether the server accepted permessage-deflate) |
+| `DeflateServerNoContextTakeover` | Whether the server agreed to `server_no_context_takeover` |
+
+### Close Status Codes
+
+`CloseStatusCode` covers the codes defined by RFC 6455: `Normal(1000)`, `Away(1001)`, `ProtocolError(1002)`, `UnsupportedData(1003)`, `NoStatus(1005)`, `Abnormal(1006)`, `InvalidData(1007)`, `PolicyViolation(1008)`, `TooBig(1009)`, `MandatoryExtension(1010)`, `ServerError(1011)`, `TlsHandshakeFailure(1015)`, and others.
+`WebSocketException` has a `Code` property for direct access to the close code.
+
+## Configuration
+
+All are writable properties; set them **before** `Connect`.
+
+| Property | Default | Description |
+|---|---|---|
+| `ConnectTimeout` | `10000` | TCP connection timeout (ms); `<=0` means no limit |
+| `HandshakeTimeout` | `10000` | TLS handshake + wait-for-101 timeout; `<=0` means no limit |
+| `CloseTimeout` | `3000` | Upper bound for waiting for the Close frame to be written and for the peer's Close reply during active close |
+| `WaitForPeerClose` | `true` | Whether an active close waits for the peer's Close frame before releasing the socket. Disable to make `CloseAsync` return immediately |
+| `ControlFrameTimeout` | `2000` | Upper bound for waiting on the send lock when replying pong/close in the receive loop; on timeout the control frame is dropped rather than blocking receive |
+| `ReceiveTimeout` | `0` | Per-receive timeout; `<=0` means no limit |
+| `SendTimeout` | `0` | Per-send timeout; `<=0` means no limit (covers only actual write IO, not lock queueing) |
+| `MaxFrameLength` | `16 MB` | Max payload per frame; `<=0` means no limit; exceeding it closes with 1009 |
+| `MaxMessageLength` | `32 MB` | Max total length of a fragmented message; `<=0` means no limit; exceeding it closes with 1009 |
+| `ReceiveBufferSize` | `16384` | Receive pre-read buffer size; larger values reduce underlying IO calls at the cost of extra memory per connection |
+| `CompressionEnabled` | `true` | Whether to request permessage-deflate. When disabled, no extension header is sent; if the server still returns one, the handshake fails with 1010 |
+| `CompressOutbound` | `false` | Whether to compress **outbound** messages. Off by default because most servers only compress downstream |
+| `CompressThreshold` | `256` | Minimum outbound message size (bytes) to compress; smaller messages grow when compressed |
+
+Negotiation results (read-only, valid after the handshake):
+
+| Property | Description |
+|---|---|
+| `Compression` | Negotiated compression method; `None` if not negotiated |
+| `ClientNoContextTakeover` | Whether the server requires the client not to reuse the compression context |
+| `ClientMaxWindowBits` | Negotiated client window bits, default `15` |
+| `IsOutboundCompressionActive` | Whether outbound compression is actually active. `true` only when `CompressOutbound` is enabled and the server replied with both `client_no_context_takeover` and `client_max_window_bits=15`; otherwise sending falls back to plaintext automatically, never emitting frames the peer cannot decompress |
+
+### TLS / ALPN
+
+Configure via `SslConfiguration` (`ClientSslConfiguration`):
+
+| Property | Default | Description |
+|---|---|---|
+| `ApplicationProtocols` | `["http/1.1"]` | ALPN **request** list |
+| `CheckCertificateRevocation` | `false` | Whether to check revocation online (`NoCheck` / `Online`) |
+| `RemoteCertificateValidationCallback` | `null` | Custom certificate validation; when `null`, the built-in strict validation is used |
+| `ClientCertificates` | `null` | Client certificate collection for mutual TLS; the first usable one is tried in order |
+| `EnabledSslProtocols` | — | Marked `Obsolete`, **has no effect**: the TLS version is negotiated by BouncyCastle |
+
+```csharp
+ws.SslConfiguration.ApplicationProtocols = new[] { "http/1.1" };
+ws.SslConfiguration.CheckCertificateRevocation = true;
+```
+
+Custom validation is for self-signed certs, private CAs, or certificate pinning. The callback's `sender` is always `null`, `chain` is an already-built `X509Chain`, and `errors` is derived from the built-in validation result (`RemoteCertificateNameMismatch` / `RemoteCertificateChainErrors`):
+
+```csharp
+// Certificate pinning: trust only the specified thumbprint (net472 has no Convert.ToHexString)
+ws.SslConfiguration.RemoteCertificateValidationCallback = (sender, cert, chain, errors) =>
+    cert != null &&
+    BitConverter.ToString(new X509Certificate2(cert).GetCertHash()).Replace("-", "") == "A1B2C3...";
+```
+
+```csharp
+// Intranet self-signed: accept only certificates chaining to the specified root CA
+ws.SslConfiguration.RemoteCertificateValidationCallback = (sender, cert, chain, errors) =>
+    errors == SslPolicyErrors.None ||
+    (chain != null && chain.ChainElements.Count > 0 &&
+     chain.ChainElements[chain.ChainElements.Count - 1].Certificate.Thumbprint == rootThumbprint);
+```
+
+### Mutual TLS (Client Certificates)
+
+```csharp
+// Load a client certificate from PFX (including the private key)
+var clientCert = new X509Certificate2(@"C:\certs\client.pfx", "password",
+    X509KeyStorageFlags.MachineKeySet | X509KeyStorageFlags.Exportable);
+
+var ws = new WebSocket("wss://internal.example.com/socket");
+ws.SslConfiguration.ClientCertificates = new X509CertificateCollection { clientCert };
+await ws.ConnectAsync();
+```
+
+- Supports **RSA** (PKCS#1 v1.5 when the server offers `rsa_pkcs1_*`, PSS for `rsa_pss_*`) and **ECDSA** private keys.
+- Private keys are **not exported**; signing is done directly via `SignHash`, so keys marked non-exportable in CNG/HSM work too.
+- Certificates in the collection are tried in order; those without a private key or whose key type is not accepted by the server are skipped; if none can be used, the handshake fails with `handshake_failure(40)` and the exception message explains why.
+- Private key handles opened during signing are released after the handshake.
+
+## Compatibility and Dependencies
+
+| Item | Requirement |
+|---|---|
+| Target frameworks | `net472` (.NET Framework 4.7.2 and above) and `netstandard2.0` |
+| Supported OS | Any Windows environment that can run .NET Framework 4.7.2+; `.NET Core 2.0+ / .NET 5+` use the `netstandard2.0` asset |
+| Language/runtime features | `Nullable` enabled at compile time; compatibility shims such as `Index/Range` are bundled, so consumers need no extra patches |
+| Third-party dependency | `BouncyCastle.Cryptography` **2.7.0** (restored automatically with the package) |
+| Symbols package | `.snupkg` provided for source-level debugging |
+| License | MIT |
+
+> `net48` is binary compatible with `net472`, so there is no separate `net48` asset: .NET Framework 4.8 projects automatically resolve to `net472` with identical behavior. The `netstandard2.0` asset has been verified with the same test suite on a .NET Framework host.
+
+## Important Notes
+
+1. **Choose the right frame type for text vs binary.** `SendAsync` always sends text frames (opcode `0x1`) and `SendBinaryAsync` sends binary frames (`0x2`); `SendAsync(byte[])` does not inspect the content and writes the bytes into a text frame as-is.
+2. **The handshake is strict.** If the server returns 101 but omits `Sec-WebSocket-Accept`, or `Upgrade`/`Connection` lacks the expected tokens, the connection is rejected (`WebSocketException`). This is an intentional security design.
+3. **A connection cannot be reused after a timeout or cancellation.** On net472, `ReadAsync`/`WriteAsync` do not truly honor cancellation, so the library breaks the blocking call by closing the socket; once a timeout/cancellation occurs, the connection is dead, `OnClose` fires once with `1006`, and the receive side throws `TimeoutException` or `OperationCanceledException`. Create a new instance to continue communication.
+4. **Do not call a blocking receive from a receive callback.** `Receive()` / `ReceiveLoop()` exclusively occupy a thread reading; calling them from `OnMessage` / `Traffic` deadlocks (the callback never returns, so the receive loop cannot read the next frame). Use `ReceiveLoopAsync()` instead, or put the synchronous loop on a separate background thread.
+5. **Prefer `*Async` on UI threads.** The synchronous methods do not deadlock, but they block the UI.
+6. **Event handlers must be fast.** `OnMessage` / `Traffic` run synchronously on the receive thread; offload long-running work to a queue. Exceptions thrown by handlers are caught and converted to `OnError` without affecting the connection state machine.
+7. **Concurrency contract:** any thread may call `SendAsync` concurrently (frame bytes are serialized); any thread may call `ReceiveAsync`/`ReceiveLoopAsync` concurrently (an internal lock guarantees one message is delivered in full to a single receiver); `CloseAsync`/`Dispose` may race with sends/receives, and `OnClose` fires only once.
+8. **No built-in auto-reconnect or heartbeat scheduling.** Call `PingAsync` as needed; reconnection is the caller's responsibility (`ConnectAsync` may only be called in the `New` state).
+9. **Size limits are enforced by default** (16 MB per frame, 32 MB per message). If your workload genuinely needs larger messages, raise the limits or set them to `<=0` before connecting.
+10. **Certificate validation makes no relaxation beyond CRL/OCSP**: revocation checking is off by default (`NoCheck`) and must be enabled explicitly; wildcard certificates match only one label, consistent with browser behavior.
+11. **An active close waits for the peer's Close** (`WaitForPeerClose = true`). If the peer does not reply, the connection is force-closed after `CloseTimeout` (3 seconds by default). Set it to `false` if close latency is critical, at the cost of the peer possibly recording this side as an abnormal disconnect.
+12. **Subprotocols are strictly validated**: a server returning an unrequested protocol, multiple protocols, or a protocol when the client requested none fails with 1002. After successful negotiation, read `SubProtocol`.
+13. **Protocol errors send a Close frame before disconnecting**: on an invalid frame (1002), decompression failure (1007), or size violation (1009), the library tries to send the corresponding close code to the peer, then immediately cleans up (`ReadyState` becomes `Closed`, `OnClose` fires once) instead of leaving a bad connection in `Open`.
+14. **Stream ownership transfers to the library for `CreateFromStream`**: `Dispose`, close, and timeout interrupts all release it; the library does not perform TLS on that stream — encryption is the caller's responsibility (`isSecure` only affects `IsSecure` and logging).
+15. **`ConnectTimeout` covers DNS resolution and per-address attempts**: resolution runs on the thread pool within the same budget and each address gets at most 5 seconds, preventing one black-hole address from consuming the whole budget. DNS resolution itself cannot be interrupted; after a timeout the background resolution still completes (the result is discarded).
+16. **`Statistics` byte counts are wire frame bytes**: including frame headers, extended length and masking key, with compressed messages counted at their compressed size; control frames count toward frames and bytes but not messages.
+
+## FAQ
+
+**Q: Why not use `ClientWebSocket`?**
+A: On .NET Framework 4.7.2 its underlying `SslStream` does not send the ALPN extension. CDNs like Cloudflare reject TLS connections without ALPN with a 403, so the handshake never reaches 101. This library adds ALPN explicitly using BouncyCastle.
+
+**Q: Why does `Negotiated` show the protocol I configured rather than what the server actually selected?**
+A: BouncyCastle 2.7.0 does not expose the server's final ALPN selection, so this property echoes the requested value from `ApplicationProtocols`; it **does not represent the negotiation result**.
+
+**Q: Why do I get 1006 immediately after connecting?**
+A: 1006 means abnormal closure with no Close frame from the peer. Common causes: the socket was closed due to a timeout/cancellation, the peer dropped the link, or `Dispose()` was called while the connection was still active.
+
+**Q: What if I get 1007, or `DeflateServerNoContextTakeover` is `false`?**
+A: This implementation creates a new decompressor **per message** and explicitly requests `server_no_context_takeover` during the handshake. If the server still retains the compression window, back-references across messages fail to decompress, and the library closes with 1007 instead of returning partial data. `DeflateServerNoContextTakeover == false` is an early signal of this problem.
+
+**Q: Can I run multiple receive loops at the same time?**
+A: Yes — `ReceiveAsync`/`ReceiveLoopAsync` may be called concurrently; the internal lock serializes the receive state machine and each message is delivered in full to one of the receivers. But you **cannot** call `Receive()` synchronously from inside an `OnMessage` callback — it re-enters the same lock and hangs.
+
+**Q: Does it support plaintext `ws://` connections?**
+A: Yes. Passing a `ws://` URL skips TLS, `IsSecure` is `false`, and `Negotiated` shows plaintext.
+
+**Q: How do I log send/receive traffic?**
+A: Set the `Traffic` property. Inbound `DATA` reports application data after decompression/reassembly (matching the `ReceiveAsync` return value), outbound reports the raw payload; control frames are reported with `PING` / `PONG` / `CLOSE` labels.
+
+**Q: Does it support a server or HTTP proxy?**
+A: No server support. There is also no built-in HTTP proxy, redirect, or cookie management. If you need a proxy, build a CONNECT tunnel to the proxy with `TcpClient` (or any custom transport), then hand the stream to `WebSocket.CreateFromStream(...)` to complete the handshake.
+
+**Q: What about self-signed certs / private CAs / certificate pinning?**
+A: Set `ws.SslConfiguration.RemoteCertificateValidationCallback`. The callback receives the leaf certificate and an already-built `X509Chain`; return `true` to allow it. If unset, the built-in strict validation applies (full chain + per-SAN + one-level wildcard).
+
+**Q: How do I send binary data?**
+A: `SendBinaryAsync(byte[])` / `SendBinary(byte[])`. The `SendAsync` family always sends text frames and never switches automatically.
+
+**Q: Why does `CloseAsync` take a while to return?**
+A: By default it waits for the peer's Close frame (`WaitForPeerClose = true`) to complete the close handshake, up to `CloseTimeout`. If the peer does not reply, that is the delay. Set `WaitForPeerClose = false` if the latency matters.
+
+**Q: I enabled `CompressOutbound` but messages are not compressed?**
+A: Outbound compression requires the server's `permessage-deflate` response to include both `client_no_context_takeover` and `client_max_window_bits=15`; otherwise this implementation falls back to plaintext (`IsOutboundCompressionActive == false`) to avoid emitting frames the peer cannot decompress. The message must also be at least `CompressThreshold` (256 bytes by default). A server returning only `server_no_context_takeover` is common — in that case compression applies to downstream only.
+
+**Q: mTLS handshake fails with `handshake_failure(40)`?**
+A: None of the certificates in `ClientCertificates` could be used: either they have no private key, or the signature algorithm for their key type (RSA/ECDSA) is not in the server's `CertificateRequest` list. Check that the certificate has a private key, is trusted by the server, and that the server accepts that key type.
+
+## License
+
+[MIT](LICENSE.txt)
+
+---
+
+# 中文
+
 面向 **.NET Framework 4.7.2+** 与 **.NET Standard 2.0** 的轻量 WebSocket 客户端。传输层使用 `TcpClient` + BouncyCastle TLS，
 在握手时显式协商 `ALPN = http/1.1`，从而解决 `ClientWebSocket` / `SslStream` 因缺少 ALPN 被
 Cloudflare 等 CDN 直接返回 **403** 的问题。API 结构参照 [websocket-sharp](https://github.com/sta/websocket-sharp)，
@@ -88,7 +471,7 @@ Install-Package TlsWebSocket
 或在 `packages.config` / `PackageReference` 中引用：
 
 ```xml
-<PackageReference Include="TlsWebSocket" Version="1.2.0" />
+<PackageReference Include="TlsWebSocket" Version="1.2.1" />
 ```
 
 > 使用旧式（非 SDK 风格）`.csproj` 时，`dotnet add package` 可能不可用，请手动添加 `PackageReference`
