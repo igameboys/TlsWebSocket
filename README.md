@@ -29,6 +29,7 @@ await ws.SendAsync("{\"op\":\"subscribe\"}");
 - [Compatibility and Dependencies](#compatibility-and-dependencies)
 - [Important Notes](#important-notes)
 - [FAQ](#faq)
+- [Changelog](#changelog)
 - [License](#license)
 
 ## Why It Exists
@@ -86,7 +87,7 @@ Install-Package TlsWebSocket
 Or reference in `packages.config` / `PackageReference`:
 
 ```xml
-<PackageReference Include="TlsWebSocket" Version="1.2.1" />
+<PackageReference Include="TlsWebSocket" Version="1.2.2" />
 ```
 
 > In legacy (non-SDK-style) `.csproj` projects, `dotnet add package` may not be available; add the `PackageReference` manually or upgrade the project to SDK style, otherwise the package may be restored but the DLL not referenced at compile time.
@@ -375,6 +376,24 @@ A: Outbound compression requires the server's `permessage-deflate` response to i
 **Q: mTLS handshake fails with `handshake_failure(40)`?**
 A: None of the certificates in `ClientCertificates` could be used: either they have no private key, or the signature algorithm for their key type (RSA/ECDSA) is not in the server's `CertificateRequest` list. Check that the certificate has a private key, is trusted by the server, and that the server accepts that key type.
 
+**Q: Do sends depend on inbound traffic? My heartbeat stalls on a quiet connection.**
+A: Not any more as of **1.2.2**. Before that, frames were written through the default `Stream.WriteAsync`. On .NET Framework that path shares one async-active semaphore with `BeginRead`, so a pending `ReadAsync` (the normal state of an idle connection) held back every `WriteAsync` until some inbound data arrived. A heartbeat could therefore stall for tens of seconds and end with `Cannot write application data on closed/failed TLS connection` once the peer dropped the idle link. 1.2.2 performs the write synchronously on the thread pool. Upgrade if you keep long-lived, low-traffic connections.
+
+## Changelog
+
+### 1.2.2
+
+- **Fix: writes no longer wait for inbound traffic.** BouncyCastle's `TlsStream` only implements synchronous `Read`/`Write`, while .NET Framework's `Stream` async implementation serializes `BeginRead` and `BeginWrite` through one async-active semaphore: a pending `ReadAsync` blocked all writes until a frame arrived. Frames are now written with a synchronous write offloaded to the thread pool, so heartbeats, pong and close frames go out immediately even on an idle connection.
+- No public API changes; drop-in replacement for 1.2.1.
+
+### 1.2.1
+
+- Bilingual README for the NuGet package page.
+
+### 1.2.0
+
+- Outbound permessage-deflate compression, mutual TLS (client certificates), `net472` + `netstandard2.0` multi-targeting.
+
 ## License
 
 [MIT](LICENSE.txt)
@@ -409,6 +428,7 @@ await ws.SendAsync("{\"op\":\"subscribe\"}");
 - [兼容性与依赖](#兼容性与依赖)
 - [注意事项](#注意事项)
 - [常见问题](#常见问题)
+- [更新日志](#更新日志)
 - [许可证](#许可证)
 
 ## 为什么需要它
@@ -471,7 +491,7 @@ Install-Package TlsWebSocket
 或在 `packages.config` / `PackageReference` 中引用：
 
 ```xml
-<PackageReference Include="TlsWebSocket" Version="1.2.1" />
+<PackageReference Include="TlsWebSocket" Version="1.2.2" />
 ```
 
 > 使用旧式（非 SDK 风格）`.csproj` 时，`dotnet add package` 可能不可用，请手动添加 `PackageReference`
@@ -795,6 +815,30 @@ A：出站压缩要求服务端在 `permessage-deflate` 响应里同时给出 `c
 **Q：mTLS 握手失败，报 `handshake_failure(40)`？**
 A：说明 `ClientCertificates` 里的证书一张都用不了：要么没有私钥，要么密钥类型（RSA/ECDSA）对应的签名算法
 不在服务端的 `CertificateRequest` 列表中。检查证书是否带私钥、是否被服务端信任，以及服务端是否接受该密钥类型。
+
+**Q：发送是否依赖下行数据？空闲连接上心跳会卡住。**
+A：**1.2.2 起不再依赖**。之前的版本用默认的 `Stream.WriteAsync` 写帧，而 .NET Framework 的异步实现让
+`BeginRead`/`BeginWrite` 共用一个 async-active 信号量：接收端挂起的 `ReadAsync`（空闲连接的常态）会挡住所有
+`WriteAsync`，直到有下行数据到达才放行。于是心跳可能卡几十秒，最后在对端断开空闲连接时抛
+`Cannot write application data on closed/failed TLS connection`。1.2.2 改为在线程池上执行同步写。
+如果你要长期保持低流量连接，请升级。
+
+## 更新日志
+
+### 1.2.2
+
+- **修复：发送不再等待下行数据**。BouncyCastle 的 `TlsStream` 只实现了同步 `Read`/`Write`，而 .NET Framework 的
+  `Stream` 异步实现让 `BeginRead`/`BeginWrite` 共用同一个 async-active 信号量，接收端挂起的 `ReadAsync` 会挡住
+  所有 `WriteAsync`，直到有帧到达才放行。现在改为在线程池上执行同步写，空闲连接上的心跳、pong、Close 帧也能立即发出。
+- 无公开 API 变更，可直接替换 1.2.1。
+
+### 1.2.1
+
+- 面向 NuGet 包页面的中英双语文档。
+
+### 1.2.0
+
+- 出站 permessage-deflate 压缩、双向 TLS（客户端证书）、`net472` + `netstandard2.0` 多目标框架。
 
 ## 许可证
 

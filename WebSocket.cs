@@ -1088,8 +1088,18 @@ public sealed class WebSocket : IDisposable
             {
                 // 拿到锁后再取流：等待期间可能已被 CloseAsync/Dispose 释放（P0-2）
                 var s = _tls ?? throw new InvalidOperationException("连接已关闭");
-                await s.WriteAsync(bytes, 0, bytes.Length, ct).ConfigureAwait(false);
-                await s.FlushAsync(ct).ConfigureAwait(false);
+
+                // BouncyCastle 的 TlsStream 只实现了同步 Read/Write。net472 上 Stream 默认的
+                // BeginRead/BeginWrite 共用同一个 async-active 信号量：接收循环挂起一个 ReadAsync 后，
+                // 所有 WriteAsync 都要等它完成。空闲连接没有下行数据时，写就会一直卡到对端断开
+                // （典型现象：心跳调用卡 50 秒，最后抛 "Cannot write application data on closed/failed TLS connection"）。
+                // 这里改用线程池执行同步写，绕开该信号量，保证心跳/控制帧在空闲连接上也能及时写出。
+                await Task.Run(() =>
+                {
+                    s.Write(bytes, 0, bytes.Length);
+                    s.Flush();
+                }, ct).ConfigureAwait(false);
+
                 Interlocked.Increment(ref _framesSent);
                 Interlocked.Add(ref _bytesSent, bytes.Length);
                 return true;

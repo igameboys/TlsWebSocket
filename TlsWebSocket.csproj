@@ -10,7 +10,7 @@
 
     <!-- NuGet 包元数据 -->
     <PackageId>TlsWebSocket</PackageId>
-    <Version>1.2.1</Version>
+    <Version>1.2.2</Version>
     <Authors>Wujindong</Authors>
     <Title>TlsWebSocket - ALPN WebSocket Client for .NET Framework / .NET Standard 2.0</Title>
     <Description>精简的 WebSocket 客户端类库，结构仿照 websocket-sharp。传输层使用 TcpClient + BouncyCastle TLS 并显式协商 ALPN=http/1.1，解决 .NET Framework 4.7.2 上 ClientWebSocket / SslStream 因缺少 ALPN 被 Cloudflare 403 的问题。支持 permessage-deflate 双向压缩、文本/二进制帧、子协议协商、自定义证书校验、双向 TLS 客户端证书、完整关闭握手、同步/异步 API 与收发统计。</Description>
@@ -20,6 +20,7 @@
     <PackageProjectUrl>https://github.com/igameboys/TlsWebSocket</PackageProjectUrl>
     <RepositoryUrl>https://github.com/igameboys/TlsWebSocket.git</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
+    <PackageReleaseNotes>1.2.2 修复空闲连接上发送被挂起读阻塞的问题：BouncyCastle 的 TlsStream 只有同步 IO，net472 的 Stream 异步实现让 BeginRead/BeginWrite 共用一个 async-active 信号量，接收端的挂起 ReadAsync 会挡住所有 WriteAsync（表现为心跳卡几十秒后抛 "Cannot write application data on closed/failed TLS connection"）。现在改为线程池上执行同步写，心跳/控制帧在空闲连接上也能立即发出。</PackageReleaseNotes>
 
     <!-- 符号包：发布到 nuget.org 时一同推送，便于调试 -->
     <IncludeSymbols>true</IncludeSymbols>
