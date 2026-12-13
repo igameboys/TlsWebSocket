@@ -105,8 +105,12 @@ BouncyCastle 2.7.0 未暴露服务端实际选择的 ALPN，`Negotiated` 属性�
 - **统计**：6 个 `long` 计数器用 `Interlocked` 维护，`Statistics` 每次读都是快照（`readonly struct`）。
   口径是**线上帧字节**：发送侧取 `bytes.Length`（含帧头/掩码），接收侧用 `FrameHeaderLength(len) + len` 估算
   （服务端帧不带掩码，帧头就是 2/4/10 字节）。控制帧计帧不计消息。
-- **连接建立**：`ConnectTcpAsync` 先 `Dns.GetHostAddresses`（`Task.Run` + `WithTimeoutAsync`，因为
-  `AbortSocket` 对阻塞中的 DNS 无效），再逐地址 `TcpClient(AddressFamily).ConnectAsync(IPAddress, port)`。
+- **连接建立**：`ConnectTcpAsync` 先 `ResolveAddressesAsync` 取地址（IP 字面量直接跳过；命中
+  `DnsCacheTimeout` 缓存直接返回；否则 `RunOnDedicatedThread` 里跑 `Dns.GetHostAddresses` 并套
+  `WithTimeoutAsync`，因为 `AbortSocket` 对阻塞中的 DNS 无效；同名并发解析用 `DnsInflight` 合并成一次），
+  再逐地址 `TcpClient(AddressFamily).ConnectAsync(IPAddress, port)`。
+  解析与握手都不走线程池：调用方往往本身就是被长连接循环占满的线程池线程，若先排队等池内线程，
+  `ConnectTimeout`/`HandshakeTimeout` 会被排队时间吃光，表现为 nslookup 毫秒级却报「DNS 解析超时」的假超时。
   单地址上限 `min(剩余预算, 5s)`，防止黑洞地址吃掉整个 `ConnectTimeout`；每次尝试前把 `_tcp` 指向当前 socket，
   这样 `AbortSocket` 仍能打断。全部失败时抛最后一个异常。
 

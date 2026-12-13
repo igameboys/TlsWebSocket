@@ -1,4 +1,5 @@
 using Org.BouncyCastle.Tls;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Net;
@@ -30,6 +31,18 @@ public sealed class WebSocket : IDisposable
         "Host", "Upgrade", "Connection", "Content-Length", "Transfer-Encoding",
         "Sec-WebSocket-Key", "Sec-WebSocket-Version", "Sec-WebSocket-Extensions", "Sec-WebSocket-Protocol",
     };
+
+    // DNS 结果缓存：key 为主机名。断线重连、成百上千条长连接会对同一域名反复解析，
+    // 缓存一小段时间即可把解析次数压到最低；同名的并发解析用 DnsInflight 合并成一次。
+    private sealed class DnsCacheEntry
+    {
+        public IPAddress[] Addresses = Array.Empty<IPAddress>();
+        public long ExpiresAtMs;
+    }
+
+    private static readonly ConcurrentDictionary<string, DnsCacheEntry> DnsCache = new(StringComparer.OrdinalIgnoreCase);
+    // 用 Lazy 包装：GetOrAdd 的工厂可能被并发调用多次，只有存进去的那个才允许真正发起解析
+    private static readonly ConcurrentDictionary<string, Lazy<Task<IPAddress[]>>> DnsInflight = new(StringComparer.OrdinalIgnoreCase);
 
     private TcpClient? _tcp;
     private TlsClientProtocol? _tlsProtocol;     // BC 协议对象：握手期间用于强制中断
@@ -173,6 +186,12 @@ public sealed class WebSocket : IDisposable
 
     /// <summary>TCP 连接超时（毫秒），&lt;=0 表示不限。net472 上靠关 socket 实现。</summary>
     public int ConnectTimeout { get; set; } = 10_000;
+
+    /// <summary>
+    /// DNS 解析结果缓存时长（毫秒），&lt;=0 表示不缓存。默认 60 秒。
+    /// 重连或批量连接同一域名时复用已解析地址，避免每次 Connect 都去查一次 DNS。
+    /// </summary>
+    public int DnsCacheTimeout { get; set; } = 60_000;
 
     /// <summary>TLS 握手 + 等待 Upgrade 响应的超时（毫秒），&lt;=0 表示不限。</summary>
     public int HandshakeTimeout { get; set; } = 10_000;
@@ -407,7 +426,66 @@ public sealed class WebSocket : IDisposable
     // ── 连接 ──
 
     /// <summary>
-    /// 建立 TCP 连接：先解析地址（放线程池并纳入超时），再逐个地址尝试。
+    /// 解析主机地址：IP 直连跳过解析；命中缓存直接返回；否则在独立线程上解析（同名并发解析合并为一次），
+    /// 整个解析受 <see cref="ConnectTimeout"/> 预算约束。
+    /// </summary>
+    private async Task<IPAddress[]> ResolveAddressesAsync(int budget, CancellationToken ct)
+    {
+        // DnsSafeHost 会去掉 IPv6 字面量的方括号，便于直接 IP 直连
+        string host = _uri.DnsSafeHost;
+
+        // 本来就是 IP 时无需解析（也省掉一次可能拖满预算的 DNS）
+        if (IPAddress.TryParse(host, out var literal))
+            return new[] { literal };
+
+        int cacheMs = DnsCacheTimeout;
+        if (cacheMs > 0 && DnsCache.TryGetValue(host, out var cached) && cached.ExpiresAtMs > NowMs())
+            return cached.Addresses;
+
+        // 同一主机并发连接只解析一次：几百条长连接同时重连时，不为每条连接各起一个解析线程。
+        // Lazy 保证即使 GetOrAdd 的工厂被并发执行多次，也只有真正存进去的那个会发起解析。
+        var lazy = DnsInflight.GetOrAdd(host, h => new Lazy<Task<IPAddress[]>>(
+            () => RunOnDedicatedThread(() => Dns.GetHostAddresses(h))));
+        try
+        {
+            var addresses = await WithTimeoutAsync(lazy.Value, budget, ct,
+                $"DNS 解析超时（{host}，{budget} ms）", AbortSocket).ConfigureAwait(false);
+
+            if (addresses == null || addresses.Length == 0)
+                throw new WebSocketException($"DNS 未解析出任何地址：{host}");
+
+            if (cacheMs > 0)
+                DnsCache[host] = new DnsCacheEntry { Addresses = addresses, ExpiresAtMs = NowMs() + cacheMs };
+
+            return addresses;
+        }
+        finally
+        {
+            // 只移除自己挂上去的那个，避免把并发的另一次解析一起清掉
+            if (DnsInflight.TryGetValue(host, out var current) && ReferenceEquals(current, lazy))
+                DnsInflight.TryRemove(host, out _);
+        }
+    }
+
+    private static long NowMs() => Stopwatch.GetTimestamp() * 1000L / Stopwatch.Frequency;
+
+    /// <summary>
+    /// 把不可取消的阻塞调用放到独立线程，而不是线程池。
+    /// 调用方本身常常就是被长连接循环占满的线程池线程：DNS/TLS 若先在线程池排队，
+    /// <see cref="ConnectTimeout"/> / <see cref="HandshakeTimeout"/> 的预算就会耗在“等一个可用工作线程”上，
+    /// 表现为命令行 nslookup 毫秒级、程序里却报「DNS 解析超时」的假超时。
+    /// </summary>
+    private static Task<T> RunOnDedicatedThread<T>(Func<T> func) =>
+        Task.Factory.StartNew(func, CancellationToken.None,
+            TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
+
+    /// <summary>同上，用于无返回值的阻塞调用。</summary>
+    private static Task RunOnDedicatedThread(Action action) =>
+        Task.Factory.StartNew(action, CancellationToken.None,
+            TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
+
+    /// <summary>
+    /// 建立 TCP 连接：先解析地址（独立线程 + 缓存，纳入超时），再逐个地址尝试。
     /// 旧实现直接 <c>TcpClient.ConnectAsync(host, port)</c>：DNS 阶段卡住时 AbortSocket 完全无效，
     /// 多地址（IPv6/IPv4）场景也无法限制单地址耗时。
     /// </summary>
@@ -416,14 +494,7 @@ public sealed class WebSocket : IDisposable
         var sw = Stopwatch.StartNew();
         int budget = ConnectTimeout;
 
-        // Dns.GetHostAddresses 是同步阻塞调用，关 socket 对它无效：放到线程池，
-        // 至少让调用方在 ConnectTimeout 内失败，而不是被一次卡死的解析无限拖住。
-        IPAddress[] addresses = await WithTimeoutAsync(
-            Task.Run(() => Dns.GetHostAddresses(_uri.Host)), budget, ct,
-            $"DNS 解析超时（{_uri.Host}，{budget} ms）", AbortSocket).ConfigureAwait(false);
-
-        if (addresses == null || addresses.Length == 0)
-            throw new WebSocketException($"DNS 未解析出任何地址：{_uri.Host}");
+        IPAddress[] addresses = await ResolveAddressesAsync(budget, ct).ConfigureAwait(false);
 
         Exception? last = null;
         foreach (IPAddress addr in addresses)
@@ -455,6 +526,10 @@ public sealed class WebSocket : IDisposable
                 if (ct.IsCancellationRequested) throw;
             }
         }
+
+        // 全部地址都连不上说明缓存可能已过期（服务端换 IP / 节点下线）：
+        // 丢掉缓存，让下一次重连重新解析，而不是在 TTL 内反复撞同一个死地址。
+        DnsCache.TryRemove(_uri.DnsSafeHost, out _);
 
         throw last ?? new WebSocketException(
             $"无法连接到 {_uri.Host}:{port}（已尝试 {addresses.Length} 个地址）");
@@ -492,9 +567,9 @@ public sealed class WebSocket : IDisposable
                     _tlsProtocol = tls;
                     try
                     {
-                        // BC 的握手是同步阻塞的，放线程池执行；同样用超时 + 关 socket 兜底，
-                        // 否则对端半开时会永久挂在这里（P0-2）。
-                        await WithTimeoutAsync(Task.Run(() => tls.Connect(client)), HandshakeTimeout, ct,
+                        // BC 的握手是同步阻塞的，放独立线程执行（不走线程池，避免被饱和的池拖到超时）；
+                        // 同样用超时 + 关 socket 兜底，否则对端半开时会永久挂在这里（P0-2）。
+                        await WithTimeoutAsync(RunOnDedicatedThread(() => tls.Connect(client)), HandshakeTimeout, ct,
                             $"TLS 握手超时（{HandshakeTimeout} ms）", AbortSocket).ConfigureAwait(false);
                         // 握手成功后重新读取：此时 m_tlsStream 才真正存在。
                         _tls = tls.Stream ?? throw new WebSocketException("TLS 握手完成但未取得应用层流（BouncyCastle Stream 为空）");

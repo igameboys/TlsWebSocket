@@ -87,7 +87,7 @@ Install-Package TlsWebSocket
 Or reference in `packages.config` / `PackageReference`:
 
 ```xml
-<PackageReference Include="TlsWebSocket" Version="1.2.2" />
+<PackageReference Include="TlsWebSocket" Version="1.2.3" />
 ```
 
 > In legacy (non-SDK-style) `.csproj` projects, `dotnet add package` may not be available; add the `PackageReference` manually or upgrade the project to SDK style, otherwise the package may be restored but the DLL not referenced at compile time.
@@ -229,7 +229,8 @@ All are writable properties; set them **before** `Connect`.
 
 | Property | Default | Description |
 |---|---|---|
-| `ConnectTimeout` | `10000` | TCP connection timeout (ms); `<=0` means no limit |
+| `ConnectTimeout` | `10000` | TCP connection timeout (ms); covers DNS resolution and per-address attempts; `<=0` means no limit |
+| `DnsCacheTimeout` | `60000` | How long (ms) a resolved address list is reused for the same host; `<=0` disables caching |
 | `HandshakeTimeout` | `10000` | TLS handshake + wait-for-101 timeout; `<=0` means no limit |
 | `CloseTimeout` | `3000` | Upper bound for waiting for the Close frame to be written and for the peer's Close reply during active close |
 | `WaitForPeerClose` | `true` | Whether an active close waits for the peer's Close frame before releasing the socket. Disable to make `CloseAsync` return immediately |
@@ -332,7 +333,7 @@ await ws.ConnectAsync();
 12. **Subprotocols are strictly validated**: a server returning an unrequested protocol, multiple protocols, or a protocol when the client requested none fails with 1002. After successful negotiation, read `SubProtocol`.
 13. **Protocol errors send a Close frame before disconnecting**: on an invalid frame (1002), decompression failure (1007), or size violation (1009), the library tries to send the corresponding close code to the peer, then immediately cleans up (`ReadyState` becomes `Closed`, `OnClose` fires once) instead of leaving a bad connection in `Open`.
 14. **Stream ownership transfers to the library for `CreateFromStream`**: `Dispose`, close, and timeout interrupts all release it; the library does not perform TLS on that stream — encryption is the caller's responsibility (`isSecure` only affects `IsSecure` and logging).
-15. **`ConnectTimeout` covers DNS resolution and per-address attempts**: resolution runs on the thread pool within the same budget and each address gets at most 5 seconds, preventing one black-hole address from consuming the whole budget. DNS resolution itself cannot be interrupted; after a timeout the background resolution still completes (the result is discarded).
+15. **`ConnectTimeout` covers DNS resolution and per-address attempts**: resolution runs on a dedicated thread (not the thread pool) within the same budget, concurrent lookups of the same host are coalesced into one, and each address attempt is capped at 5 seconds. Results are cached for `DnsCacheTimeout` (60 s by default) so reconnects do not resolve again; the cache is dropped when every cached address fails to connect. DNS resolution itself cannot be interrupted; after a timeout the background resolution still completes (the result is discarded). IP-literal hosts skip resolution entirely.
 16. **`Statistics` byte counts are wire frame bytes**: including frame headers, extended length and masking key, with compressed messages counted at their compressed size; control frames count toward frames and bytes but not messages.
 
 ## FAQ
@@ -380,6 +381,12 @@ A: None of the certificates in `ClientCertificates` could be used: either they h
 A: Not any more as of **1.2.2**. Before that, frames were written through the default `Stream.WriteAsync`. On .NET Framework that path shares one async-active semaphore with `BeginRead`, so a pending `ReadAsync` (the normal state of an idle connection) held back every `WriteAsync` until some inbound data arrived. A heartbeat could therefore stall for tens of seconds and end with `Cannot write application data on closed/failed TLS connection` once the peer dropped the idle link. 1.2.2 performs the write synchronously on the thread pool. Upgrade if you keep long-lived, low-traffic connections.
 
 ## Changelog
+
+### 1.2.3
+
+- **Fix: no more spurious `DNS 解析超时` under load.** DNS resolution and the TLS handshake now run on dedicated threads instead of the thread pool, so a saturated pool (for example hundreds of long-lived sockets held by the caller) can no longer consume `ConnectTimeout`/`HandshakeTimeout` while the blocking work waits to be scheduled.
+- New `DnsCacheTimeout` (default 60 s): resolved addresses are cached per host and reused on reconnect; concurrent lookups of the same host are coalesced into one. The cache is dropped when every cached address fails to connect.
+- IP-literal hosts skip DNS resolution entirely.
 
 ### 1.2.2
 
@@ -491,7 +498,7 @@ Install-Package TlsWebSocket
 或在 `packages.config` / `PackageReference` 中引用：
 
 ```xml
-<PackageReference Include="TlsWebSocket" Version="1.2.2" />
+<PackageReference Include="TlsWebSocket" Version="1.2.3" />
 ```
 
 > 使用旧式（非 SDK 风格）`.csproj` 时，`dotnet add package` 可能不可用，请手动添加 `PackageReference`
@@ -638,7 +645,8 @@ await ws.CloseAsync(CloseStatusCode.Normal, "done");
 
 | 属性 | 默认值 | 说明 |
 |---|---|---|
-| `ConnectTimeout` | `10000` | TCP 连接超时（毫秒），`<=0` 不限 |
+| `ConnectTimeout` | `10000` | TCP 连接超时（毫秒），覆盖 DNS 解析与逐地址尝试，`<=0` 不限 |
+| `DnsCacheTimeout` | `60000` | 同一域名的解析结果复用时长（毫秒），`<=0` 不缓存 |
 | `HandshakeTimeout` | `10000` | TLS 握手 + 等待 101 的超时，`<=0` 不限 |
 | `CloseTimeout` | `3000` | 主动关闭时等待 Close 帧写出、以及等待对端回 Close 的上限 |
 | `WaitForPeerClose` | `true` | 主动关闭时是否等对端回 Close 帧再释放 socket。关掉可让 `CloseAsync` 立即返回 |
@@ -757,8 +765,10 @@ await ws.ConnectAsync();
     发给对端，然后立即清理连接状态（`ReadyState` 变为 `Closed`、`OnClose` 触发一次），不会把坏连接留在 `Open`。
 14. **`CreateFromStream` 的流所有权移交库**：`Dispose`、关闭与超时打断都会释放它；库不会在该流上再做 TLS，
     是否加密由调用方保证（`isSecure` 只影响 `IsSecure` 与日志）。
-15. **`ConnectTimeout` 覆盖 DNS 解析与逐地址尝试**：解析放到线程池并纳入同一份预算，单地址最多 5 秒，
-    避免一个黑洞地址吃掉全部预算。DNS 解析本身无法被中断，超时后后台解析仍会跑完（结果直接丢弃）。
+15. **`ConnectTimeout` 覆盖 DNS 解析与逐地址尝试**：解析在独立线程上执行（不走线程池），同名并发解析合并为一次，
+    单地址最多 5 秒，避免一个黑洞地址吃掉全部预算；结果按 `DnsCacheTimeout`（默认 60 秒）缓存，重连不再重复解析，
+    缓存地址全部连不上时缓存会被丢弃。DNS 解析本身无法被中断，超时后后台解析仍会跑完（结果直接丢弃）。
+    主机是 IP 字面量时完全跳过解析。
 16. **`Statistics` 的字节口径是线上帧字节**：含帧头、扩展长度与掩码 key，压缩消息按压缩后长度计；
     控制帧计入帧数与字节数，但不计入消息数。
 
@@ -824,6 +834,14 @@ A：**1.2.2 起不再依赖**。之前的版本用默认的 `Stream.WriteAsync` 
 如果你要长期保持低流量连接，请升级。
 
 ## 更新日志
+
+### 1.2.3
+
+- **修复：高并发/线程池饱和时误报 `DNS 解析超时`**。DNS 解析与 TLS 握手改为在独立线程上执行，不再排进线程池；
+  调用方持有大量长连接把线程池占满时，阻塞操作不会再把 `ConnectTimeout`/`HandshakeTimeout` 的预算耗在排队上。
+- 新增 `DnsCacheTimeout`（默认 60 秒）：解析结果按域名缓存、重连复用，同名并发解析合并为一次；
+  缓存地址全部连不上时自动丢弃缓存。
+- 主机是 IP 字面量时完全跳过 DNS 解析。
 
 ### 1.2.2
 
