@@ -612,8 +612,10 @@ public sealed class WebSocket : IDisposable
             foreach (var (k, v) in _customHeaders) req.SetHeader(k, v);
 
             byte[] request = req.ToBytes();
-            await ssl.WriteAsync(request, 0, request.Length, ct).ConfigureAwait(false);
-            await ssl.FlushAsync(ct).ConfigureAwait(false);
+            // 写出 Upgrade 请求同样要套超时：net472 上 BC/NetworkStream 的 WriteAsync 不真正响应 ct，
+            // 半开连接下写可能永久阻塞，超时即关 socket 打断，避免 Connect() 卡死不返回（重连循环停摆）。
+            await WithTimeoutAsync(WriteUpgradeRequestAsync(ssl, request, ct), HandshakeTimeout, ct,
+                $"发送 Upgrade 请求超时（{HandshakeTimeout} ms）", AbortSocket).ConfigureAwait(false);
 
             // 读响应头：BC/NetworkStream 的 ReadAsync 在 net472 上不真正响应 ct，
             // 所以必须用超时兜底，超时即关 socket 打断阻塞读。
@@ -658,14 +660,24 @@ public sealed class WebSocket : IDisposable
         }
     }
 
+    /// <summary>写出 Upgrade 请求并刷新，供 WithTimeoutAsync 超时包装调用。</summary>
+    private static async Task WriteUpgradeRequestAsync(Stream ssl, byte[] request, CancellationToken ct)
+    {
+        await ssl.WriteAsync(request, 0, request.Length, ct).ConfigureAwait(false);
+        await ssl.FlushAsync(ct).ConfigureAwait(false);
+    }
+
     /// <summary>释放 TLS 流与 socket 以打断正在阻塞的 connect / 握手 / 读操作。</summary>
     private void AbortSocket()
     {
-        // 先释放 BC 的应用层流（若握手已完成）打断其内部阻塞读；
-        // 握手期间该流尚不存在，必须直接 Close 协议对象来释放底层 NetworkStream。
-        try { _tls?.Dispose(); } catch { /* 忽略 */ }
-        try { _tlsProtocol?.Close(); } catch { /* 忽略 */ }
+        // 必须先关底层 socket：只有关闭 Socket 才能立刻打断握手线程上阻塞的 Read/Write。
+        // 若先调 _tlsProtocol.Close()，BC 的 HandleClose 会尝试写出 user_canceled alert，
+        // 在连接半开/写阻塞时这个写会卡住，导致 _tcp.Close() 永远执行不到，
+        // WithTimeoutAsync 的 onTimeout 无法返回，Connect() 就卡死不返回、外层无法重连。
         try { _tcp?.Close(); } catch { /* 忽略 */ }
+        // socket 已关闭，后续 Close/Dispose 即使尝试写 alert 也会立即失败，不会再阻塞
+        try { _tlsProtocol?.Close(); } catch { /* 忽略 */ }
+        try { _tls?.Dispose(); } catch { /* 忽略 */ }
     }
 
     /// <summary>

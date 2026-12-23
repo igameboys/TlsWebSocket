@@ -87,7 +87,7 @@ Install-Package TlsWebSocket
 Or reference in `packages.config` / `PackageReference`:
 
 ```xml
-<PackageReference Include="TlsWebSocket" Version="1.2.3" />
+<PackageReference Include="TlsWebSocket" Version="1.2.4" />
 ```
 
 > In legacy (non-SDK-style) `.csproj` projects, `dotnet add package` may not be available; add the `PackageReference` manually or upgrade the project to SDK style, otherwise the package may be restored but the DLL not referenced at compile time.
@@ -382,6 +382,11 @@ A: Not any more as of **1.2.2**. Before that, frames were written through the de
 
 ## Changelog
 
+### 1.2.4
+
+- **Fix: `Connect()` could hang forever after a handshake timeout/cancellation, stalling the caller's reconnect loop.** `AbortSocket()` now closes the underlying `TcpClient` socket first, then the BouncyCastle protocol object and TLS stream. Previously it closed the protocol object first, whose `HandleClose` writes a `user_canceled` alert; on a half-open connection that synchronous write could block, so `_tcp.Close()` never ran, `WithTimeoutAsync`'s `onTimeout` never returned, and `Connect()` never threw — leaving the caller stuck with no way to reconnect. Sending the Upgrade request is now also wrapped with `HandshakeTimeout` so a blocked write cannot hang `Connect()`.
+- No public API changes; drop-in replacement for 1.2.3.
+
 ### 1.2.3
 
 - **Fix: no more spurious `DNS 解析超时` under load.** DNS resolution and the TLS handshake now run on dedicated threads instead of the thread pool, so a saturated pool (for example hundreds of long-lived sockets held by the caller) can no longer consume `ConnectTimeout`/`HandshakeTimeout` while the blocking work waits to be scheduled.
@@ -498,7 +503,7 @@ Install-Package TlsWebSocket
 或在 `packages.config` / `PackageReference` 中引用：
 
 ```xml
-<PackageReference Include="TlsWebSocket" Version="1.2.3" />
+<PackageReference Include="TlsWebSocket" Version="1.2.4" />
 ```
 
 > 使用旧式（非 SDK 风格）`.csproj` 时，`dotnet add package` 可能不可用，请手动添加 `PackageReference`
@@ -834,6 +839,11 @@ A：**1.2.2 起不再依赖**。之前的版本用默认的 `Stream.WriteAsync` 
 如果你要长期保持低流量连接，请升级。
 
 ## 更新日志
+
+### 1.2.4
+
+- **修复：握手超时/取消后 `Connect()` 可能永久卡死，导致调用方无法自动重连**。`AbortSocket()` 改为先关闭底层 `TcpClient` socket，再关闭 BouncyCastle 协议对象与 TLS 流。旧实现先关协议对象，其 `HandleClose` 会尝试写出 `user_canceled` alert；在连接半开/写阻塞时这个同步写会卡住，导致 `_tcp.Close()` 永远执行不到、`WithTimeoutAsync` 的 `onTimeout` 无法返回、`Connect()` 抛不出异常，调用方重连循环就此停摆。发送 Upgrade 请求也补上了 `HandshakeTimeout` 超时保护，避免写阻塞卡死 `Connect()`。
+- 无公开 API 变更，可直接替换 1.2.3。
 
 ### 1.2.3
 

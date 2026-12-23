@@ -10,7 +10,7 @@
 
     <!-- NuGet 包元数据 -->
     <PackageId>TlsWebSocket</PackageId>
-    <Version>1.2.3</Version>
+    <Version>1.2.4</Version>
     <Authors>Wujindong</Authors>
     <Title>TlsWebSocket - ALPN WebSocket Client for .NET Framework / .NET Standard 2.0</Title>
     <Description>精简的 WebSocket 客户端类库，结构仿照 websocket-sharp。传输层使用 TcpClient + BouncyCastle TLS 并显式协商 ALPN=http/1.1，解决 .NET Framework 4.7.2 上 ClientWebSocket / SslStream 因缺少 ALPN 被 Cloudflare 403 的问题。支持 permessage-deflate 双向压缩、文本/二进制帧、子协议协商、自定义证书校验、双向 TLS 客户端证书、完整关闭握手、同步/异步 API 与收发统计。</Description>
@@ -20,7 +20,7 @@
     <PackageProjectUrl>https://github.com/igameboys/TlsWebSocket</PackageProjectUrl>
     <RepositoryUrl>https://github.com/igameboys/TlsWebSocket.git</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
-    <PackageReleaseNotes>1.2.3 修复高并发、线程池饱和时误报「DNS 解析超时」的问题：DNS 解析与 TLS 握手改为在独立线程上执行，不再排进线程池；新增按域名缓存解析结果（DnsCacheTimeout，默认 60 秒）并合并同时发起的同名解析；IP 字面量主机直接跳过解析。</PackageReleaseNotes>
+    <PackageReleaseNotes>1.2.4 修复握手超时/取消后 Connect() 可能永久卡死、导致调用方无法自动重连的问题：AbortSocket 改为先关闭底层 socket，再关闭 TLS 协议对象，避免 BC 写 user_canceled alert 在半开连接上阻塞；并为发送 Upgrade 请求补上超时保护。1.2.3 修复高并发、线程池饱和时误报「DNS 解析超时」的问题：DNS 解析与 TLS 握手改为在独立线程上执行，不再排进线程池；新增按域名缓存解析结果（DnsCacheTimeout，默认 60 秒）并合并同时发起的同名解析；IP 字面量主机直接跳过解析。</PackageReleaseNotes>
 
     <!-- 符号包：发布到 nuget.org 时一同推送，便于调试 -->
     <IncludeSymbols>true</IncludeSymbols>
