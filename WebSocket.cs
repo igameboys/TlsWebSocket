@@ -102,49 +102,70 @@ public sealed class WebSocket : IDisposable
         }
 
         private readonly WebSocket _owner;
+        // _sync 保护 _timer/_cancelReg/_disposed 与 WebSocket.Dispose 的并发访问：
+        // Dispose 可能在 Enter/Leave 正执行时关掉守卫，避免 _timer.Change 抛 ObjectDisposedException
+        // 或 struct 类型的 _cancelReg 出现赋值/Dispose 竞态。
+        private readonly object _sync = new();
         private System.Threading.Timer? _timer;
         private CancellationTokenRegistration _cancelReg;
         private GuardState? _state;
+        private bool _disposed;
 
         public IoGuard(WebSocket owner) => _owner = owner;
 
         public void Enter(CancellationToken ct, int timeoutMs)
         {
-            if (!ct.CanBeCanceled && timeoutMs <= 0) { _state = null; return; }
+            if (!ct.CanBeCanceled && timeoutMs <= 0) { Volatile.Write(ref _state, null); return; }
 
             var state = new GuardState();
-            Volatile.Write(ref _state, state);
-            if (ct.CanBeCanceled)
-                _cancelReg = ct.Register(static s =>
-                {
-                    var (g, st) = ((IoGuard, GuardState))s!;
-                    if (ReferenceEquals(Volatile.Read(ref g._state), st))
-                    {
-                        Volatile.Write(ref st.Canceled, 1);
-                        g._owner.AbortSocket();
-                    }
-                }, (this, state));
-            if (timeoutMs > 0)
+            lock (_sync)
             {
-                _timer ??= new System.Threading.Timer(static s =>
-                {
-                    var (g, st) = ((IoGuard, GuardState))s!;
-                    if (ReferenceEquals(Volatile.Read(ref g._state), st))
-                    {
-                        Volatile.Write(ref st.TimedOut, 1);
-                        g._owner.AbortSocket();
-                    }
-                }, (this, state), System.Threading.Timeout.Infinite, System.Threading.Timeout.Infinite);
-                _timer.Change(timeoutMs, System.Threading.Timeout.Infinite);
+                if (_disposed) return;
+                Volatile.Write(ref _state, state);
+                if (ct.CanBeCanceled) _cancelReg = RegisterCancel(ct, state);
+                if (timeoutMs > 0) ArmTimer(state, timeoutMs);
             }
+        }
+
+        /// <summary>注册取消回调：ct 取消时校验仍是当前状态，再关 socket 打断阻塞 IO。</summary>
+        private CancellationTokenRegistration RegisterCancel(CancellationToken ct, GuardState state) =>
+            ct.Register(static s =>
+            {
+                var (g, st) = ((IoGuard, GuardState))s!;
+                if (ReferenceEquals(Volatile.Read(ref g._state), st))
+                {
+                    Volatile.Write(ref st.Canceled, 1);
+                    g._owner.AbortSocket();
+                }
+            }, (this, state));
+
+        /// <summary>
+        /// 启动本轮计时器并把 (this, GuardState) 绑定为回调状态。
+        /// net472 / netstandard2.0 的 Timer.Change 不支持更新回调 state，若常驻复用同一个 Timer，
+        /// 回调将永久绑定首次 Enter 的状态，导致后续所有超时失效；因此有超时时每轮新建 Timer。
+        /// 默认 SendTimeout/ReceiveTimeout 为 0，热路径不走到这里，分配代价可接受。
+        /// </summary>
+        private void ArmTimer(GuardState state, int timeoutMs)
+        {
+            _timer?.Dispose();
+            _timer = new System.Threading.Timer(static s =>
+            {
+                var (g, st) = ((IoGuard, GuardState))s!;
+                if (!ReferenceEquals(Volatile.Read(ref g._state), st)) return;
+                if (Interlocked.Exchange(ref st.TimedOut, 1) == 0)
+                    g._owner.AbortSocket();
+            }, (this, state), timeoutMs, System.Threading.Timeout.Infinite);
         }
 
         public void Leave()
         {
             // 先让状态失效（在途回调随即 no-op），再注销注册、停表。
             Volatile.Write(ref _state, null);
-            _cancelReg.Dispose();
-            _timer?.Change(System.Threading.Timeout.Infinite, System.Threading.Timeout.Infinite);
+            lock (_sync)
+            {
+                _cancelReg.Dispose();
+                _timer?.Change(System.Threading.Timeout.Infinite, System.Threading.Timeout.Infinite);
+            }
         }
 
         public bool IsCanceled(CancellationToken ct)
@@ -161,10 +182,15 @@ public sealed class WebSocket : IDisposable
 
         public void Dispose()
         {
-            Volatile.Write(ref _state, null);
-            _cancelReg.Dispose();
-            _timer?.Dispose();
-            _timer = null;
+            lock (_sync)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                Volatile.Write(ref _state, null);
+                _cancelReg.Dispose();
+                _timer?.Dispose();
+                _timer = null;
+            }
         }
     }
 
@@ -433,38 +459,66 @@ public sealed class WebSocket : IDisposable
     {
         // DnsSafeHost 会去掉 IPv6 字面量的方括号，便于直接 IP 直连
         string host = _uri.DnsSafeHost;
-
-        // 本来就是 IP 时无需解析（也省掉一次可能拖满预算的 DNS）
         if (IPAddress.TryParse(host, out var literal))
             return new[] { literal };
 
         int cacheMs = DnsCacheTimeout;
+        if (TryGetCachedAddresses(host, cacheMs, out var cached))
+            return cached!;
+
+        var lazy = DnsInflight.GetOrAdd(host, CreateDnsInflight);
+        var addresses = await WithTimeoutAsync(lazy.Value, budget, ct,
+            $"DNS 解析超时（{host}，{budget} ms）", AbortSocket).ConfigureAwait(false);
+        if (addresses == null || addresses.Length == 0)
+            throw new WebSocketException($"DNS 未解析出任何地址：{host}");
+
+        if (cacheMs > 0)
+            DnsCache[host] = new DnsCacheEntry { Addresses = addresses, ExpiresAtMs = NowMs() + cacheMs };
+        return addresses;
+    }
+
+    /// <summary>从 DNS 缓存读取未过期的解析结果。</summary>
+    private static bool TryGetCachedAddresses(string host, int cacheMs, out IPAddress[]? addresses)
+    {
         if (cacheMs > 0 && DnsCache.TryGetValue(host, out var cached) && cached.ExpiresAtMs > NowMs())
-            return cached.Addresses;
-
-        // 同一主机并发连接只解析一次：几百条长连接同时重连时，不为每条连接各起一个解析线程。
-        // Lazy 保证即使 GetOrAdd 的工厂被并发执行多次，也只有真正存进去的那个会发起解析。
-        var lazy = DnsInflight.GetOrAdd(host, h => new Lazy<Task<IPAddress[]>>(
-            () => RunOnDedicatedThread(() => Dns.GetHostAddresses(h))));
-        try
         {
-            var addresses = await WithTimeoutAsync(lazy.Value, budget, ct,
-                $"DNS 解析超时（{host}，{budget} ms）", AbortSocket).ConfigureAwait(false);
-
-            if (addresses == null || addresses.Length == 0)
-                throw new WebSocketException($"DNS 未解析出任何地址：{host}");
-
-            if (cacheMs > 0)
-                DnsCache[host] = new DnsCacheEntry { Addresses = addresses, ExpiresAtMs = NowMs() + cacheMs };
-
-            return addresses;
+            addresses = cached.Addresses;
+            return true;
         }
-        finally
+        addresses = null;
+        return false;
+    }
+
+    /// <summary>
+    /// 创建一次共享的 DNS 解析。Lazy 保证 GetOrAdd 的并发败者不会被求值、不会启动解析线程。
+    /// 清理 inflight 条目挂在「解析真正结束」的延续上，而不是调用方的 finally：
+    /// net472 的 Dns.GetHostAddresses 不可取消，超时只是当前 Connect 放弃等待、底层线程仍在运行；
+    /// 若超时就清掉条目，下次重连会再起新线程，反复超时会不断堆积永久挂起的线程，最终耗尽线程资源。
+    /// 保留 inflight 直到解析结束，后续重连复用同一次解析（各自仍受 ConnectTimeout 约束）。
+    /// </summary>
+    private static Lazy<Task<IPAddress[]>> CreateDnsInflight(string host)
+    {
+        Lazy<Task<IPAddress[]>>? lazy = null;
+        lazy = new Lazy<Task<IPAddress[]>>(() =>
         {
-            // 只移除自己挂上去的那个，避免把并发的另一次解析一起清掉
-            if (DnsInflight.TryGetValue(host, out var current) && ReferenceEquals(current, lazy))
-                DnsInflight.TryRemove(host, out _);
-        }
+            var task = RunOnDedicatedThread(() => Dns.GetHostAddresses(host));
+            // 解析结束时清理 inflight，并顺带观察可能的异常（所有等待者都已超时离开时，
+            // 这个 faulted task 没人 await，否则会产生 UnobservedTaskException 噪声）
+            _ = task.ContinueWith(t =>
+            {
+                _ = t.Exception;
+                RemoveInflightIfSame(host, lazy!);
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            return task;
+        });
+        return lazy;
+    }
+
+    /// <summary>只移除自己挂上去的 inflight 条目，避免误清新一轮解析。</summary>
+    private static void RemoveInflightIfSame(string host, Lazy<Task<IPAddress[]>> lazy)
+    {
+        if (DnsInflight.TryGetValue(host, out var current) && ReferenceEquals(current, lazy))
+            DnsInflight.TryRemove(host, out _);
     }
 
     private static long NowMs() => Stopwatch.GetTimestamp() * 1000L / Stopwatch.Frequency;
@@ -832,20 +886,18 @@ public sealed class WebSocket : IDisposable
         SubProtocol = value;
     }
 
-    /// <summary>释放传输层资源（幂等，不抛异常）。</summary>
+    /// <summary>释放传输层资源（幂等，不抛异常）。必须先关 socket 再关 TLS 协议对象。</summary>
     private void TearDown()
     {
         var tls = _tls;
-        var protocol = _tlsProtocol;
-        var tcp = _tcp;
+        // 复用 AbortSocket 的关闭顺序：先关底层 socket，再关 BC 协议对象与 TLS 流。
+        // 若颠倒顺序，BC 的 Close() 会在半开连接上写 alert 阻塞，导致 TearDown 卡死、OnClose 永不触发。
+        AbortSocket();
+
         _tls = null;
         _tlsProtocol = null;
         _tcp = null;
         _buffered = null;
-        if (tls != null) { try { tls.Dispose(); } catch { /* 忽略 */ } }
-        // 握手失败时应用层流还未创建，协议对象需要单独关闭，避免底层流泄漏（P0-2）
-        if (protocol != null) { try { protocol.Close(); } catch { /* 忽略 */ } }
-        if (tcp != null) { try { tcp.Dispose(); } catch { /* 忽略 */ } }
         // 外部流：Connect 之前 _tls 还没接管它，这里兜底释放，避免 CreateFromStream 后直接 Dispose 泄漏
         if (_externalStream != null && !ReferenceEquals(tls, _externalStream))
         {
@@ -1144,67 +1196,83 @@ public sealed class WebSocket : IDisposable
 
     /// <summary>
     /// 写出一个帧。所有出站帧必须串行化（P0-1）。
-    /// 序列化与掩码在锁外完成，临界区里只剩一次 Write+Flush；
+    /// 序列化与掩码在锁外完成，临界区里只剩一次受 IO 守卫保护的写 IO。
     /// dropIfBusy=true 用于接收循环内部生成的控制帧：拿不到锁就丢弃，绝不卡住收包。
+    /// writeTimeoutMs 为非守卫路径（控制帧/关闭帧）的写 IO 超时上限，避免底层写阻塞时卡死调用线程。
     /// </summary>
-    private async Task<bool> WriteFrameAsync(WebSocketFrame frame, CancellationToken ct, bool dropIfBusy = false, bool armGuard = true)
+    private async Task<bool> WriteFrameAsync(WebSocketFrame frame, CancellationToken ct,
+        bool dropIfBusy = false, bool armGuard = true, int writeTimeoutMs = 0)
     {
         byte[] bytes = frame.ToArray();          // 纯计算，不触碰共享状态，放锁外可缩短临界区
 
-        // 接收循环内部的 pong/close 由 ReceiveAsync 的 IO 守卫统一管，不重复注册；
-        // CloseAsync 有自己的 CloseTimeout cts，也不叠加守卫；外部发送才启用发送守卫。
-        armGuard = armGuard && !dropIfBusy;
-
-        if (dropIfBusy)
-        {
-            if (!await _sendLock.WaitAsync(ControlFrameTimeout, ct).ConfigureAwait(false))
-                return false;
-        }
-        else
-        {
-            await _sendLock.WaitAsync(ct).ConfigureAwait(false);
-        }
+        if (!await AcquireSendLockAsync(ct, dropIfBusy).ConfigureAwait(false))
+            return false;
 
         try
         {
-            // 守卫必须在拿到锁之后才启动：SendTimeout 只覆盖真正的写 IO。
-            // 若放在等锁之前，并发发送的排队时间会被算进超时，排队线程超时后
-            // 触发 AbortSocket 会切断整条连接（含正在写的大帧）。
-            if (armGuard) _sendGuard.Enter(ct, SendTimeout);
-            try
-            {
-                // 拿到锁后再取流：等待期间可能已被 CloseAsync/Dispose 释放（P0-2）
-                var s = _tls ?? throw new InvalidOperationException("连接已关闭");
-
-                // BouncyCastle 的 TlsStream 只实现了同步 Read/Write。net472 上 Stream 默认的
-                // BeginRead/BeginWrite 共用同一个 async-active 信号量：接收循环挂起一个 ReadAsync 后，
-                // 所有 WriteAsync 都要等它完成。空闲连接没有下行数据时，写就会一直卡到对端断开
-                // （典型现象：心跳调用卡 50 秒，最后抛 "Cannot write application data on closed/failed TLS connection"）。
-                // 这里改用线程池执行同步写，绕开该信号量，保证心跳/控制帧在空闲连接上也能及时写出。
-                await Task.Run(() =>
-                {
-                    s.Write(bytes, 0, bytes.Length);
-                    s.Flush();
-                }, ct).ConfigureAwait(false);
-
-                Interlocked.Increment(ref _framesSent);
-                Interlocked.Add(ref _bytesSent, bytes.Length);
-                return true;
-            }
-            catch (Exception) when (armGuard)
-            {
-                ThrowIoInterrupted(isReceive: false, SendTimeout, ct, _sendGuard);
-                throw;
-            }
-            finally
-            {
-                if (armGuard) _sendGuard.Leave();
-            }
+            // 拿到锁后再取流：等待期间可能已被 CloseAsync/Dispose 释放（P0-2）
+            var s = _tls ?? throw new InvalidOperationException("连接已关闭");
+            // 守卫必须在拿到锁之后才启动：避免把并发发送的排队时间算进超时，
+            // 也避免排队线程超时后触发 AbortSocket 切断正在写的大帧。
+            return await WriteFrameLockedAsync(s, bytes, ct, armGuard && !dropIfBusy, writeTimeoutMs)
+                .ConfigureAwait(false);
         }
         finally
         {
             _sendLock.Release();
         }
+    }
+
+    /// <summary>获取发送锁；dropIfBusy=true 时最多等 ControlFrameTimeout，超时返回 false。</summary>
+    private async Task<bool> AcquireSendLockAsync(CancellationToken ct, bool dropIfBusy)
+    {
+        if (dropIfBusy)
+            return await _sendLock.WaitAsync(ControlFrameTimeout, ct).ConfigureAwait(false);
+
+        await _sendLock.WaitAsync(ct).ConfigureAwait(false);
+        return true;
+    }
+
+    /// <summary>持锁执行写 IO：武装守卫、写字节、按守卫类型决定是否做中断异常转换。</summary>
+    private async Task<bool> WriteFrameLockedAsync(Stream s, byte[] bytes, CancellationToken ct,
+        bool useSendGuard, int writeTimeoutMs)
+    {
+        // 外部发送复用常驻 _sendGuard 避免热路径分配；控制帧/关闭帧属低频路径，
+        // 用局部守卫即可，从而让它们也拥有「超时/取消 → AbortSocket 打断阻塞写」的能力。
+        var guard = useSendGuard ? _sendGuard : new IoGuard(this);
+        int timeout = useSendGuard ? SendTimeout : writeTimeoutMs;
+        guard.Enter(ct, timeout);
+        try
+        {
+            await WriteRawAsync(s, bytes, ct).ConfigureAwait(false);
+            Interlocked.Increment(ref _framesSent);
+            Interlocked.Add(ref _bytesSent, bytes.Length);
+            return true;
+        }
+        catch (Exception) when (useSendGuard)
+        {
+            ThrowIoInterrupted(isReceive: false, SendTimeout, ct, _sendGuard);
+            throw;
+        }
+        finally
+        {
+            guard.Leave();
+            if (!useSendGuard) guard.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// 线程池执行同步写。BouncyCastle 的 TlsStream 只实现同步 Read/Write，且 net472 上
+    /// BeginWrite 与挂起的 ReadAsync 共用 async-active 信号量，直接 WriteAsync 会卡到对端断开；
+    /// 放线程池可绕开该信号量。ct 不中断已启动的同步写，真正打断靠守卫的 AbortSocket。
+    /// </summary>
+    private static async Task WriteRawAsync(Stream s, byte[] bytes, CancellationToken ct)
+    {
+        await Task.Run(() =>
+        {
+            s.Write(bytes, 0, bytes.Length);
+            s.Flush();
+        }, ct).ConfigureAwait(false);
     }
 
     // ── 接收 ──
@@ -1338,7 +1406,8 @@ public sealed class WebSocket : IDisposable
                 case Opcode.Ping:
                     RaiseTraffic("<<<", "PING", payload, inReceive: true);
                     // 回 pong 是控制帧：若发送锁被业务发送占用超过 ControlFrameTimeout，宁可不回也不阻塞收包
-                    await WriteFrameAsync(WebSocketFrame.CreatePong(payload), ct, dropIfBusy: true).ConfigureAwait(false);
+                    await WriteFrameAsync(WebSocketFrame.CreatePong(payload), ct,
+                        dropIfBusy: true, writeTimeoutMs: ControlFrameTimeout).ConfigureAwait(false);
                     break;
 
                 case Opcode.Pong:
@@ -1517,7 +1586,8 @@ public sealed class WebSocket : IDisposable
 
     private async Task TrySendCloseFrameAsync(ushort code)
     {
-        try { await WriteFrameAsync(WebSocketFrame.CreateClose(code, ""), default, dropIfBusy: true).ConfigureAwait(false); }
+        try { await WriteFrameAsync(WebSocketFrame.CreateClose(code, ""), default,
+            dropIfBusy: true, writeTimeoutMs: ControlFrameTimeout).ConfigureAwait(false); }
         catch { /* 忽略：关闭帧是尽力而为，失败不应阻断收尾 */ }
     }
 
@@ -1553,7 +1623,8 @@ public sealed class WebSocket : IDisposable
             // 关闭帧写出必须有时限：对端不读时不能把调用方卡死
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             if (CloseTimeout > 0) cts.CancelAfter(CloseTimeout);
-            await WriteFrameAsync(WebSocketFrame.CreateClose((ushort)code, reason), cts.Token, armGuard: false).ConfigureAwait(false);
+            await WriteFrameAsync(WebSocketFrame.CreateClose((ushort)code, reason), cts.Token,
+                armGuard: false, writeTimeoutMs: CloseTimeout).ConfigureAwait(false);
         }
         catch { /* 忽略：对端可能已经断开 */ }
         finally

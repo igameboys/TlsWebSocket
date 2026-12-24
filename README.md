@@ -87,7 +87,7 @@ Install-Package TlsWebSocket
 Or reference in `packages.config` / `PackageReference`:
 
 ```xml
-<PackageReference Include="TlsWebSocket" Version="1.2.4" />
+<PackageReference Include="TlsWebSocket" Version="1.2.5" />
 ```
 
 > In legacy (non-SDK-style) `.csproj` projects, `dotnet add package` may not be available; add the `PackageReference` manually or upgrade the project to SDK style, otherwise the package may be restored but the DLL not referenced at compile time.
@@ -232,9 +232,9 @@ All are writable properties; set them **before** `Connect`.
 | `ConnectTimeout` | `10000` | TCP connection timeout (ms); covers DNS resolution and per-address attempts; `<=0` means no limit |
 | `DnsCacheTimeout` | `60000` | How long (ms) a resolved address list is reused for the same host; `<=0` disables caching |
 | `HandshakeTimeout` | `10000` | TLS handshake + wait-for-101 timeout; `<=0` means no limit |
-| `CloseTimeout` | `3000` | Upper bound for waiting for the Close frame to be written and for the peer's Close reply during active close |
+| `CloseTimeout` | `3000` | Upper bound for writing the Close frame (including a blocked underlying write) and waiting for the peer's Close reply during active close |
 | `WaitForPeerClose` | `true` | Whether an active close waits for the peer's Close frame before releasing the socket. Disable to make `CloseAsync` return immediately |
-| `ControlFrameTimeout` | `2000` | Upper bound for waiting on the send lock when replying pong/close in the receive loop; on timeout the control frame is dropped rather than blocking receive |
+| `ControlFrameTimeout` | `2000` | Upper bound for waiting on the send lock and writing pong/close replies in the receive loop; on timeout the control frame is dropped rather than blocking receive |
 | `ReceiveTimeout` | `0` | Per-receive timeout; `<=0` means no limit |
 | `SendTimeout` | `0` | Per-send timeout; `<=0` means no limit (covers only actual write IO, not lock queueing) |
 | `MaxFrameLength` | `16 MB` | Max payload per frame; `<=0` means no limit; exceeding it closes with 1009 |
@@ -382,6 +382,14 @@ A: Not any more as of **1.2.2**. Before that, frames were written through the de
 
 ## Changelog
 
+### 1.2.5
+
+- **Fix: several paths could block forever.** Control frames (pong / close replies) and active-close frames now carry their own write-IO timeout (`ControlFrameTimeout` / `CloseTimeout`) with `AbortSocket` interruption, so a blocked underlying write can no longer hang `CloseAsync` or stall the receive thread.
+- **Fix: `TearDown()` releases the socket before the TLS protocol object** (matching `AbortSocket`), preventing BouncyCastle's `Close()` from blocking on a `user_canceled` alert over a half-open connection.
+- **Fix: DNS resolution no longer leaks dedicated threads on repeated timeouts.** The inflight entry is now kept until the underlying resolution actually finishes, so subsequent reconnects reuse the same in-progress lookup instead of spawning a new thread each time.
+- **Fix: IO guard races and timeout expiration.** `IoGuard` now synchronizes its timer/registration with `Dispose()`; its timer is recreated per armed round so that `SendTimeout`/`ReceiveTimeout` remain effective after the first receive/send (previously the reused `Timer` kept the first round's callback state, silently disabling later timeouts).
+- No public API changes; drop-in replacement for 1.2.4.
+
 ### 1.2.4
 
 - **Fix: `Connect()` could hang forever after a handshake timeout/cancellation, stalling the caller's reconnect loop.** `AbortSocket()` now closes the underlying `TcpClient` socket first, then the BouncyCastle protocol object and TLS stream. Previously it closed the protocol object first, whose `HandleClose` writes a `user_canceled` alert; on a half-open connection that synchronous write could block, so `_tcp.Close()` never ran, `WithTimeoutAsync`'s `onTimeout` never returned, and `Connect()` never threw — leaving the caller stuck with no way to reconnect. Sending the Upgrade request is now also wrapped with `HandshakeTimeout` so a blocked write cannot hang `Connect()`.
@@ -503,7 +511,7 @@ Install-Package TlsWebSocket
 或在 `packages.config` / `PackageReference` 中引用：
 
 ```xml
-<PackageReference Include="TlsWebSocket" Version="1.2.4" />
+<PackageReference Include="TlsWebSocket" Version="1.2.5" />
 ```
 
 > 使用旧式（非 SDK 风格）`.csproj` 时，`dotnet add package` 可能不可用，请手动添加 `PackageReference`
@@ -653,9 +661,9 @@ await ws.CloseAsync(CloseStatusCode.Normal, "done");
 | `ConnectTimeout` | `10000` | TCP 连接超时（毫秒），覆盖 DNS 解析与逐地址尝试，`<=0` 不限 |
 | `DnsCacheTimeout` | `60000` | 同一域名的解析结果复用时长（毫秒），`<=0` 不缓存 |
 | `HandshakeTimeout` | `10000` | TLS 握手 + 等待 101 的超时，`<=0` 不限 |
-| `CloseTimeout` | `3000` | 主动关闭时等待 Close 帧写出、以及等待对端回 Close 的上限 |
+| `CloseTimeout` | `3000` | 主动关闭时写出 Close 帧（含底层写阻塞被打断）、以及等待对端回 Close 的上限 |
 | `WaitForPeerClose` | `true` | 主动关闭时是否等对端回 Close 帧再释放 socket。关掉可让 `CloseAsync` 立即返回 |
-| `ControlFrameTimeout` | `2000` | 接收循环回 pong/close 时等发送锁的上限，超时即丢弃该控制帧而不阻塞收包 |
+| `ControlFrameTimeout` | `2000` | 接收循环回 pong/close 时等发送锁与写出控制帧的上限，超时即丢弃该控制帧而不阻塞收包 |
 | `ReceiveTimeout` | `0` | 单次接收超时，`<=0` 不限 |
 | `SendTimeout` | `0` | 单次发送超时，`<=0` 不限（只覆盖真正的写 IO，排队等锁不计入） |
 | `MaxFrameLength` | `16 MB` | 单帧载荷上限，`<=0` 不限，超限按 1009 断开 |
@@ -839,6 +847,14 @@ A：**1.2.2 起不再依赖**。之前的版本用默认的 `Stream.WriteAsync` 
 如果你要长期保持低流量连接，请升级。
 
 ## 更新日志
+
+### 1.2.5
+
+- **修复：多处可能导致阻塞卡死的问题**。控制帧（回 pong / 回 close）与主动关闭帧现在都带上各自的写 IO 超时（`ControlFrameTimeout` / `CloseTimeout`）并通过 `AbortSocket` 打断，底层写阻塞不再能卡死 `CloseAsync` 或拖住收包线程。
+- **修复：`TearDown()` 改为先关 socket 再关 TLS 协议对象**（与 `AbortSocket` 顺序一致），避免 BouncyCastle 的 `Close()` 在半开连接上写 `user_canceled` alert 阻塞。
+- **修复：DNS 解析超时不再反复起新线程堆积**。inflight 条目改为保留到解析真正结束，后续重连复用同一次进行中的解析，而不是每轮超时都新建线程。
+- **修复：IO 守卫竞态与超时失效**。`IoGuard` 对计时器/取消注册与 `Dispose()` 加锁同步；计时器按每轮重新创建，使 `SendTimeout`/`ReceiveTimeout` 在首次收发之后依然有效（旧实现复用同一个 `Timer`，回调状态永久绑定第一轮，导致后续超时静默失效）。
+- 无公开 API 变更，可直接替换 1.2.4。
 
 ### 1.2.4
 
