@@ -1,6 +1,7 @@
 using Org.BouncyCastle.Tls;
 using Org.BouncyCastle.Tls.Crypto;
 using Org.BouncyCastle.Tls.Crypto.Impl.BC;
+using System.Net;
 using System.Net.Security;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -41,26 +42,55 @@ internal sealed class AlpnTlsClient : DefaultTlsClient, IDisposable
         _clientCertificates = clientCertificates;
     }
 
+    /// <summary>
+    /// 构造 TLS ClientHello 扩展：ALPN 与 SNI。
+    /// 业务规则：RFC 6066 §3 禁止在 SNI 的 HostName 中发送 IP 字面量（含 IPv6 的方括号形式），
+    /// 且 HostName 必须是 ASCII 域名（IDN 由 Uri.IdnHost 转成 Punycode）；域名才发送 SNI。
+    /// </summary>
     public override IDictionary<int, byte[]> GetClientExtensions()
     {
         var ext = base.GetClientExtensions() ?? new Dictionary<int, byte[]>();
 
-        var names = new List<ProtocolName>();
+        var names = new List<ProtocolName>(_protocols.Count);
         foreach (string p in _protocols) names.Add(ParseProtocolName(p));
         TlsExtensionsUtilities.AddAlpnExtensionClient(ext, names);
 
-        var sni = new List<ServerName>();
-        sni.Add(new ServerName(0, Encoding.UTF8.GetBytes(_host)));
-        TlsExtensionsUtilities.AddServerNameExtensionClient(ext, sni);
+        if (!IPAddress.TryParse(_host, out _))
+            TlsExtensionsUtilities.AddServerNameExtensionClient(ext, BuildServerName());
 
         return ext;
     }
 
-    /// <summary>ProtocolName 的公开入口只有 Parse(Stream)，按 ALPN 的 1 字节长度前缀构造。</summary>
+    /// <summary>构造并校验 SNI 扩展内容。</summary>
+    /// <returns>仅含一个 HostName 的 SNI 列表。</returns>
+    /// <remarks>业务规则：ASCII 域名且长度 1~255，违反则拒绝握手而非发出非法 ClientHello。</remarks>
+    private List<ServerName> BuildServerName()
+    {
+        if (_host.Length == 0 || _host.Length > 255)
+            throw new ArgumentException($"SNI 主机名长度非法（1~255）：{_host}");
+        foreach (char c in _host)
+            if (c >= 0x80)
+                throw new ArgumentException($"SNI 主机名必须是 ASCII 域名（IDN 需转 Punycode）：{_host}");
+        return new List<ServerName> { new ServerName(0, Encoding.ASCII.GetBytes(_host)) };
+    }
+
+    /// <summary>
+    /// 按 ALPN 的 1 字节长度前缀构造 ProtocolName（其公开入口只有 Parse(Stream)）。
+    /// </summary>
+    /// <param name="value">ALPN 协议名，如 http/1.1。</param>
+    /// <remarks>
+    /// 业务规则：RFC 7301 要求协议名非空且 UTF-8 长度在 1~255 之间；
+    /// 直接强转 byte 会静默截断超长名称，因此这里显式拒绝非法输入。
+    /// </remarks>
     private static ProtocolName ParseProtocolName(string value)
     {
+        if (string.IsNullOrEmpty(value))
+            throw new ArgumentException("ALPN 协议名不能为空", nameof(value));
         byte[] bytes = Encoding.UTF8.GetBytes(value);
-        using var ms = new MemoryStream();
+        if (bytes.Length > 255)
+            throw new ArgumentException($"ALPN 协议名长度 {bytes.Length} 超过 255 字节上限：{value}", nameof(value));
+
+        using var ms = new MemoryStream(bytes.Length + 1);
         ms.WriteByte((byte)bytes.Length);
         ms.Write(bytes, 0, bytes.Length);
         ms.Position = 0;
@@ -102,9 +132,11 @@ internal sealed class AlpnTlsClient : DefaultTlsClient, IDisposable
     private const string RsaOid = "1.2.840.113549.1.1.1";
     private const string EcOid = "1.2.840.10045.2.1";
 
+    /// <summary>按公钥 OID 判断证书是否为 RSA 密钥。</summary>
     private static bool IsRsaKey(X509Certificate2 cert) =>
         string.Equals(cert.PublicKey?.Oid?.Value, RsaOid, StringComparison.Ordinal);
 
+    /// <summary>按公钥 OID 判断证书是否为 ECDSA 密钥。</summary>
     private static bool IsEcKey(X509Certificate2 cert) =>
         string.Equals(cert.PublicKey?.Oid?.Value, EcOid, StringComparison.Ordinal);
 
@@ -112,6 +144,10 @@ internal sealed class AlpnTlsClient : DefaultTlsClient, IDisposable
     /// 用证书的私钥句柄直接签名，不导出私钥参数。
     /// 这样 CNG/HSM 里不可导出的密钥也能用——.NET Framework 从 PFX 重新导入的证书常常导不出私钥参数。
     /// </summary>
+    /// <param name="cert">客户端证书。</param>
+    /// <param name="alg">服务端接受的签名算法。</param>
+    /// <returns>签名器；哈希算法不支持或私钥不可用时返回 null，调用方换下一张证书。</returns>
+    /// <remarks>分支：ecdsa 走 ECDsaCredentialedSigner；rsa 与 rsa_pss_* 按填充方式走 RsaCredentialedSigner。</remarks>
     private TlsCredentialedSigner? TryCreateSigner(X509Certificate2 cert, SignatureAndHashAlgorithm alg)
     {
         var bcCertificate = new Certificate(new[] { Crypto.CreateCertificate(cert.RawData) });
@@ -154,6 +190,9 @@ internal sealed class AlpnTlsClient : DefaultTlsClient, IDisposable
         }
     }
 
+    /// <summary>把 BouncyCastle 的 TLS HashAlgorithm 常量映射为 .NET 的 HashAlgorithmName。</summary>
+    /// <param name="bcHash">BC 哈希算法编号。</param>
+    /// <returns>对应的 .NET 哈希名；不支持的算法返回 default（Name 为 null，调用方据此放弃）。</returns>
     private static HashAlgorithmName ToHashAlgorithmName(short bcHash)
     {
         switch (bcHash)
@@ -168,8 +207,15 @@ internal sealed class AlpnTlsClient : DefaultTlsClient, IDisposable
 
     /// <summary>
     /// 从服务端给出的算法列表里挑一个与证书密钥类型匹配的签名算法。
-    /// 优先 SHA-2 及以上；同一强度下 PKCS#1 v1.5 优先于 PSS，兼容性更好。SHA-1 只在别无选择时使用。
     /// </summary>
+    /// <param name="request">服务端下发的 CertificateRequest，含支持的签名算法列表。</param>
+    /// <param name="isRsa">证书公钥是否为 RSA。</param>
+    /// <param name="isEc">证书公钥是否为 ECDSA。</param>
+    /// <returns>选中的签名算法；没有可用算法时返回 null，调用方换下一张证书。</returns>
+    /// <remarks>
+    /// 业务规则：优先 SHA-2 及以上；同一强度下 PKCS#1 v1.5 优先于 PSS（兼容性更好），
+    /// SHA-1 只在别无选择时使用。RSA 同时兼容 rsa_pss_rsae_* 与 rsa_pss_pss_* 两组 PSS 算法。
+    /// </remarks>
     private static SignatureAndHashAlgorithm? ChooseSignatureAlgorithm(BcCertificateRequest request, bool isRsa, bool isEc)
     {
         IList<SignatureAndHashAlgorithm>? supported = request?.SupportedSignatureAlgorithms;
@@ -183,7 +229,10 @@ internal sealed class AlpnTlsClient : DefaultTlsClient, IDisposable
             bool rsaFamily = alg.Signature == SignatureAlgorithm.rsa
                           || alg.Signature == SignatureAlgorithm.rsa_pss_rsae_sha256
                           || alg.Signature == SignatureAlgorithm.rsa_pss_rsae_sha384
-                          || alg.Signature == SignatureAlgorithm.rsa_pss_rsae_sha512;
+                          || alg.Signature == SignatureAlgorithm.rsa_pss_rsae_sha512
+                          || alg.Signature == SignatureAlgorithm.rsa_pss_pss_sha256
+                          || alg.Signature == SignatureAlgorithm.rsa_pss_pss_sha384
+                          || alg.Signature == SignatureAlgorithm.rsa_pss_pss_sha512;
 
             if (isRsa && rsaFamily)
             {
@@ -259,33 +308,62 @@ internal sealed class AlpnTlsClient : DefaultTlsClient, IDisposable
         public void Dispose() => _ecdsa.Dispose();
 
         /// <summary>
-        /// TLS 要求 ECDSA 签名是 DER 的 ECDSA-Sig-Value（SEQUENCE { INTEGER r, INTEGER s }），
-        /// 而 .NET Framework 的 ECDsaCng.SignHash 返回的是 IEEE P1363 定长拼接（r‖s）。
-        /// 这里按首字节区分：DER 一定以 0x30(SEQUENCE) 开头，否则按 P1363 转一次。
+        /// 把 ECDsa.SignHash 的结果统一成 TLS 要求的 DER ECDSA-Sig-Value。
         /// </summary>
+        /// <param name="signature">ECDsa.SignHash 的输出。</param>
+        /// <remarks>
+        /// 分支：空数组原样返回；已以 0x30(SEQUENCE) 开头说明是 DER，直接返回；
+        /// 奇数长度不符合 P1363（r‖s 定长拼接）格式，原样返回交给 TLS 层报错；
+        /// 其余按 P1363 拆分 r/s 并编码为 DER。
+        /// </remarks>
         private static byte[] ToDer(byte[]? signature)
         {
             if (signature == null || signature.Length == 0) return signature ?? Array.Empty<byte>();
             if (signature[0] == 0x30) return signature;
-            if ((signature.Length & 1) != 0) return signature;      // 长度不对，原样返回
+            if ((signature.Length & 1) != 0) return signature;
 
             int half = signature.Length / 2;
             byte[] r = TrimLeadingZeros(signature, 0, half);
             byte[] s = TrimLeadingZeros(signature, half, half);
+            return EncodeDerSequence(r, s);
+        }
 
+        /// <summary>
+        /// 将 r、s 两个正整数编码为 DER 的 SEQUENCE { INTEGER r, INTEGER s }。
+        /// </summary>
+        /// <param name="r">已按 DER INTEGER 规则补齐符号位的 r 字节串。</param>
+        /// <param name="s">已按 DER INTEGER 规则补齐符号位的 s 字节串。</param>
+        /// <remarks>SEQUENCE 内容长度可能超过 127（如 P-521 约 138 字节），必须走 DER 长形式长度编码。</remarks>
+        private static byte[] EncodeDerSequence(byte[] r, byte[] s)
+        {
             int bodyLength = 2 + r.Length + 2 + s.Length;
-            var der = new byte[2 + bodyLength];
+            byte[] lengthBytes = EncodeDerLength(bodyLength);
+            var der = new byte[1 + lengthBytes.Length + bodyLength];
             int p = 0;
-            der[p++] = 0x30;
-            der[p++] = (byte)bodyLength;                            // P-256/P-384 的 r、s 都远小于 128 字节
-            der[p++] = 0x02;
-            der[p++] = (byte)r.Length;
+            der[p++] = 0x30;                        // SEQUENCE tag
+            Buffer.BlockCopy(lengthBytes, 0, der, p, lengthBytes.Length);
+            p += lengthBytes.Length;
+
+            der[p++] = 0x02;                        // INTEGER r
+            der[p++] = (byte)r.Length;              // r/s 最大约 67 字节，单字节长度足够
             Buffer.BlockCopy(r, 0, der, p, r.Length);
             p += r.Length;
-            der[p++] = 0x02;
+
+            der[p++] = 0x02;                        // INTEGER s
             der[p++] = (byte)s.Length;
             Buffer.BlockCopy(s, 0, der, p, s.Length);
             return der;
+        }
+
+        /// <summary>按 ASN.1 DER 规则编码内容长度。</summary>
+        /// <param name="length">SEQUENCE 内容字节数。</param>
+        /// <remarks>分支：&lt;128 用短形式单字节；否则用长形式 0x80|长度字节数 + 大端长度。</remarks>
+        private static byte[] EncodeDerLength(int length)
+        {
+            if (length < 0x80) return new[] { (byte)length };
+            if (length <= 0xFF) return new[] { (byte)0x81, (byte)length };
+            if (length <= 0xFFFF) return new[] { (byte)0x82, (byte)(length >> 8), (byte)length };
+            return new[] { (byte)0x83, (byte)(length >> 16), (byte)(length >> 8), (byte)length };
         }
 
         /// <summary>去掉 P1363 的定长前导零，并按 DER INTEGER 规则在最高位为 1 时补一个 0x00。</summary>

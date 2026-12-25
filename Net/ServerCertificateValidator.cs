@@ -83,12 +83,29 @@ internal static class ServerCertificateValidator
 
     // ── 主机名 ──
 
+    /// <summary>
+    /// 校验证书主机名与连接目标是否一致。
+    /// </summary>
+    /// <param name="leaf">服务端叶子证书。</param>
+    /// <param name="host">连接主机名，允许 IPv6 字面量带方括号（Uri.Host 的形式）。</param>
+    /// <remarks>
+    /// 分支：IP 字面量只比对 SAN 的 iPAddress；域名优先逐条比对 SAN 的 dNSName，
+    /// 完全没有 SAN 时才按 RFC 6125 §6.4.4 回退到 CN。
+    /// </remarks>
     private static bool MatchesHostname(X509Certificate2 leaf, string host)
     {
         if (string.IsNullOrEmpty(host)) return false;
 
+        // Uri.Host 对 IPv6 字面量会保留方括号（"[::1]"），而 SAN 的 iPAddress 存的是裸地址
+        if (host.Length >= 2 && host[0] == '[' && host[host.Length - 1] == ']')
+            host = host.Substring(1, host.Length - 2);
+
         if (IPAddress.TryParse(host, out IPAddress? ip))
             return MatchesIp(ReadSan(leaf).Ips, ip);
+
+        // FQDN 末尾根点（"example.com."）与证书 dNSName 的 "example.com" 等价
+        if (host.Length > 1 && host[host.Length - 1] == '.')
+            host = host.Substring(0, host.Length - 1);
 
         var (dnsNames, _) = ReadSan(leaf);
         if (dnsNames.Count > 0)
@@ -104,6 +121,9 @@ internal static class ServerCertificateValidator
     }
 
     /// <summary>RFC 6125 风格匹配：通配符只允许出现在最左 label，且只能匹配一级。</summary>
+    /// <param name="pattern">证书中的 dNSName 或 CN。</param>
+    /// <param name="host">已规范化（去方括号/末尾根点）的连接主机名。</param>
+    /// <remarks>分支：精确匹配大小写不敏感；以 "*." 开头的模式要求后跟至少一个 label 且不含其他通配符，裸域不匹配。</remarks>
     private static bool MatchesDnsPattern(string pattern, string host)
     {
         if (pattern.Length == 0 || host.Length == 0) return false;

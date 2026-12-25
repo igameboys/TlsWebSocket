@@ -87,7 +87,7 @@ Install-Package TlsWebSocket
 Or reference in `packages.config` / `PackageReference`:
 
 ```xml
-<PackageReference Include="TlsWebSocket" Version="1.2.5" />
+<PackageReference Include="TlsWebSocket" Version="1.2.6" />
 ```
 
 > In legacy (non-SDK-style) `.csproj` projects, `dotnet add package` may not be available; add the `PackageReference` manually or upgrade the project to SDK style, otherwise the package may be restored but the DLL not referenced at compile time.
@@ -382,6 +382,16 @@ A: Not any more as of **1.2.2**. Before that, frames were written through the de
 
 ## Changelog
 
+### 1.2.6
+
+- **Fix: IPv6 / IDN / FQDN host handling.** DNS lookup, SNI, certificate hostname validation and the `Host` header now share one normalized ASCII host: IPv6 literals skip SNI and drop brackets, internationalized domains are converted to Punycode via `Uri.IdnHost`, and FQDN root dots are stripped. SNI itself is additionally validated as 1–255 ASCII characters.
+- **Fix: ECDSA client certificates on P-521.** DER `ECDSA-Sig-Value` now uses long-form length encoding; `rsa_pss_pss_*` signature algorithms are also accepted.
+- **Fix: frame header validation.** Control frames and continuation frames with `RSV1=1` are rejected with 1002, and ALPN protocol names are validated to 1–255 bytes instead of silently truncating.
+- **Fix: timeout boundary and resource bounds.** Timeout wrappers re-check task completion before aborting the socket; the static DNS cache is capped at 512 entries; `CloseAsync` shares one `CloseTimeout` budget across writing the Close frame and waiting for the peer, reports `wasClean=false` when the frame could not be written, and always tears down in `finally`.
+- **Fix: input and encoding edge cases.** `SendAsync(string)` uses strict UTF-8 (rejects invalid surrogates), custom header names follow the RFC 7230 `tchar` whitelist, response headers decode as ISO-8859-1 instead of ASCII, decompressed output pre-allocation is capped by `MaxMessageLength`, and `LimitedMemoryStream` disposes its inner stream.
+- **Maintenance:** random masking uses one shared RNG with thread-local batches (no per-thread CSP handle leak); `WebSocket` is split into focused `partial` files with Chinese XML comments; 25 offline protocol self-tests added under `tests/TlsWebSocket.Tests`.
+- No public API changes; drop-in replacement for 1.2.5.
+
 ### 1.2.5
 
 - **Fix: several paths could block forever.** Control frames (pong / close replies) and active-close frames now carry their own write-IO timeout (`ControlFrameTimeout` / `CloseTimeout`) with `AbortSocket` interruption, so a blocked underlying write can no longer hang `CloseAsync` or stall the receive thread.
@@ -511,7 +521,7 @@ Install-Package TlsWebSocket
 或在 `packages.config` / `PackageReference` 中引用：
 
 ```xml
-<PackageReference Include="TlsWebSocket" Version="1.2.5" />
+<PackageReference Include="TlsWebSocket" Version="1.2.6" />
 ```
 
 > 使用旧式（非 SDK 风格）`.csproj` 时，`dotnet add package` 可能不可用，请手动添加 `PackageReference`
@@ -847,6 +857,16 @@ A：**1.2.2 起不再依赖**。之前的版本用默认的 `Stream.WriteAsync` 
 如果你要长期保持低流量连接，请升级。
 
 ## 更新日志
+
+### 1.2.6
+
+- **修复：IPv6 / IDN / FQDN 主机名处理**。DNS 解析、SNI、证书主机名校验与 `Host` 首部统一使用规范化 ASCII 主机名：IPv6 字面量跳过 SNI 并去掉方括号，国际化域名通过 `Uri.IdnHost` 转为 Punycode，FQDN 末尾根点统一去除；SNI 额外校验为 1~255 个 ASCII 字符。
+- **修复：P-521 ECDSA 客户端证书**。DER `ECDSA-Sig-Value` 改用长形式长度编码，同时支持 `rsa_pss_pss_*` 签名算法。
+- **修复：帧头校验**。控制帧与续帧带 `RSV1=1` 一律按 1002 拒绝；ALPN 协议名校验为 1~255 字节，不再静默截断。
+- **修复：超时边界与资源上限**。超时包装在打断 socket 前复查任务是否已完成；静态 DNS 缓存限制为 512 条；`CloseAsync` 写帧与等对端 Close 共用 `CloseTimeout` 总预算，写帧失败时 `wasClean=false`，并保证在 `finally` 中释放传输层。
+- **修复：输入与编码边界**。`SendAsync(string)` 使用严格 UTF-8（拒绝非法代理对），自定义头名按 RFC 7230 `tchar` 白名单校验，响应头改用 ISO-8859-1 解码，解压预分配受 `MaxMessageLength` 约束，`LimitedMemoryStream` 正确释放内部流。
+- **维护**：帧掩码改用全局共享 RNG + 线程本地批量缓冲（不再每线程持有 CSP 句柄）；`WebSocket` 按职责拆分为多个 `partial` 文件并补齐中文注释；新增 25 项离线协议自测（`tests/TlsWebSocket.Tests`）。
+- 无公开 API 变更，可直接替换 1.2.5。
 
 ### 1.2.5
 

@@ -1,8 +1,14 @@
+using System.Text;
+
 namespace TlsWebSocket;
 
 /// <summary>HTTP Upgrade 响应（握手响应）。</summary>
 internal sealed class HttpResponse
 {
+    // RFC 7230 §3.2.4 允许头值含 obs-text（0x80~0xFF）；ISO-8859-1 逐字节无损映射，
+    // 不像 ASCII 解码那样把非 ASCII 字节静默替换为 '?'（影响 ResponseHeaders 诊断）。
+    private static readonly Encoding HeaderEncoding = Encoding.GetEncoding(28591);
+
     internal int StatusCode { get; private set; }
     internal string StatusText { get; private set; } = "";
 
@@ -10,9 +16,13 @@ internal sealed class HttpResponse
     /// 解析状态行和首部。headBytes 里可能只有前 count 个字节属于响应头，
     /// 用 offset/count 直接解析，省掉调用方为切出响应头而做的一次整块拷贝。
     /// </summary>
+    /// <param name="headBytes">包含响应头的字节数组。</param>
+    /// <param name="offset">响应头起始偏移。</param>
+    /// <param name="count">响应头字节数。</param>
+    /// <remarks>业务规则：同名头按 RFC 7230 §3.2.2 用 ", " 合并，而非后一条覆盖前一条。</remarks>
     internal static HttpResponse Parse(byte[] headBytes, int offset, int count)
     {
-        string head = Encoding.ASCII.GetString(headBytes, offset, count);
+        string head = HeaderEncoding.GetString(headBytes, offset, count);
         var lines = head.Split(new[] { "\r\n" }, StringSplitOptions.None);
         var resp = new HttpResponse();
 

@@ -6,6 +6,7 @@ namespace TlsWebSocket.Net;
 /// 旧写法 <c>[.. raw, 0x00, 0x00, 0xFF, 0xFF]</c> 会为每条消息整包复制一次，
 /// 这里改成拼接视图，接收热路径上少一次与消息等长的拷贝。
 /// 全部数据在内存里，Read 永不阻塞；ReadAsync 直接返回已完成任务。
+/// 本类只持有调用方传入的 byte[] 引用，没有 IDisposable 成员，因此无需重写 Dispose。
 /// </summary>
 internal sealed class ConcatStream : Stream
 {

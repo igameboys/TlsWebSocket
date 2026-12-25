@@ -3,7 +3,7 @@ using TlsWebSocket.Net;
 namespace TlsWebSocket;
 
 /// <summary>
-/// WebSocket 帧：负责帧的序列化(ToArray)和解析(ReadFrame)。
+/// WebSocket 帧：负责帧的序列化(ToArray)和解析(ReadFrameAsync)。
 /// 结构（RFC 6455 5.2）：FIN RSV1 RSV2 RSV3 opcode | MASK payloadLen | [扩展长度] | [掩码key] | payload
 /// </summary>
 internal sealed class WebSocketFrame
@@ -36,25 +36,25 @@ internal sealed class WebSocketFrame
 
     private WebSocketFrame() { }
 
-    internal Fin Fin => _fin;
-    internal Opcode Opcode => _opcode;
-    internal bool IsCompressed => _rsv1 == Rsv.On;
-    internal bool IsFinal => _fin == Fin.Final;
-    internal bool IsControl => _opcode is Opcode.Close or Opcode.Ping or Opcode.Pong;
-    internal PayloadData PayloadData => _payload;
+    // 出站帧工厂：接收路径改用静态 ReadFrameAsync 直接返回字段元组，不需要实例属性
 
+    /// <summary>构造完整的文本帧（FIN=1）。</summary>
     internal static WebSocketFrame CreateText(byte[] data, bool mask, bool compressed = false) =>
         new(Fin.Final, Opcode.Text, data, compressed, mask);
 
+    /// <summary>构造完整的二进制帧（FIN=1）。</summary>
     internal static WebSocketFrame CreateBinary(byte[] data, bool mask, bool compressed = false) =>
         new(Fin.Final, Opcode.Binary, data, compressed, mask);
 
+    /// <summary>构造空载荷的 Ping 帧。</summary>
     internal static WebSocketFrame CreatePing(bool mask) =>
         new(Fin.Final, Opcode.Ping, [], false, mask);
 
+    /// <summary>构造回显 Ping 载荷的 Pong 帧（客户端帧强制带掩码）。</summary>
     internal static WebSocketFrame CreatePong(byte[] data) =>
         new(Fin.Final, Opcode.Pong, data, false, true);
 
+    /// <summary>构造带状态码与原因的 Close 帧。</summary>
     internal static WebSocketFrame CreateClose(ushort code, string reason) =>
         new(Fin.Final, Opcode.Close, new PayloadData(code, reason).ToArray(), false, true);
 
@@ -120,26 +120,66 @@ internal sealed class WebSocketFrame
         Opcode opcode = (Opcode)(scratch[0] & 0x0F);
         Mask mask = (scratch[1] & 0x80) != 0 ? Mask.On : Mask.Off;
 
+        long len = await ReadPayloadLengthAsync(stream, scratch, ct).ConfigureAwait(false);
+        ValidateFrameHeader(opcode, fin, rsv1, rsv2, rsv3, mask, len, maxFrameLength);
+
+        // 零载荷帧（如空 Ping/Close）复用 Array.Empty，避免每条控制帧分配空数组
+        byte[] payload = len == 0 ? Array.Empty<byte>() : new byte[len];
+        if (len > 0) await ReadExactAsync(stream, payload, payload.Length, ct).ConfigureAwait(false);
+        return (opcode, fin == Fin.Final, rsv1 == Rsv.On, payload);
+    }
+
+    /// <summary>读取 7 位基本长度及可能的 16/64 位扩展长度。</summary>
+    /// <param name="stream">已读完 2 字节基本帧头的输入流。</param>
+    /// <param name="scratch">至少 8 字节的复用缓冲，用于承接扩展长度字节。</param>
+    /// <param name="ct">取消令牌。</param>
+    /// <remarks>
+    /// 分支：126 读 2 字节无符号长度；127 读 8 字节无符号长度。
+    /// 业务规则：RFC 6455 §5.2 要求 64 位长度最高位为 0（为 1 判 1002）；
+    /// 超过 int.MaxValue 判 1009，因为 .NET 数组无法承载。
+    /// </remarks>
+    private static async Task<long> ReadPayloadLengthAsync(Stream stream, byte[] scratch, CancellationToken ct)
+    {
         long len = scratch[1] & 0x7F;
         if (len == 126)
         {
             await ReadExactAsync(stream, scratch, 2, ct).ConfigureAwait(false);
-            len = BinaryUtil.ReadUInt16BE(scratch);
+            return BinaryUtil.ReadUInt16BE(scratch);
         }
-        else if (len == 127)
+        if (len == 127)
         {
             await ReadExactAsync(stream, scratch, 8, ct).ConfigureAwait(false);
             ulong raw = BinaryUtil.ReadUInt64BE(scratch);
-            // RFC 6455 5.2：64 位长度的最高位必须为 0。为 1 说明对端在发垃圾
-            // （典型场景是流被错位解析），不能当作无符号长度硬转成 long
+            // 最高位为 1 说明对端在发垃圾（典型场景是流被错位解析），不能强转成 long
             if ((raw & 0x8000_0000_0000_0000UL) != 0)
                 throw new WebSocketException(CloseStatusCode.ProtocolError, "帧长度最高位必须为 0（RFC 6455 5.2）");
             if (raw > int.MaxValue)
                 throw new WebSocketException(CloseStatusCode.TooBig, $"帧长度 {raw} 超过可处理上限");
-            len = (long)raw;
+            return (long)raw;
         }
+        return len;
+    }
 
-        // RFC 6455 5.5：控制帧载荷 ≤125 字节且不可分片
+    /// <summary>在分配载荷数组之前完成全部帧头合法性校验。</summary>
+    /// <param name="opcode">4 位操作码。</param>
+    /// <param name="fin">FIN 标志。</param>
+    /// <param name="rsv1">RSV1，permessage-deflate 压缩位。</param>
+    /// <param name="rsv2">RSV2，必须为 0。</param>
+    /// <param name="rsv3">RSV3，必须为 0。</param>
+    /// <param name="mask">MASK 位，服务端帧必须为 0。</param>
+    /// <param name="len">解析出的载荷长度。</param>
+    /// <param name="maxFrameLength">单帧上限，&lt;=0 表示不限。</param>
+    /// <remarks>
+    /// 业务规则：先校验 1009 上限再校验 1002 协议错误，避免超长畸形帧丢失 1009 语义（P1-3）；
+    /// RFC 6455 §5.2/§5.5：控制帧载荷 ≤125、不可分片且 RSV1/2/3 全为 0；
+    /// 续帧的 RSV1 约束由接收状态机校验。所有校验必须早于 new byte[len] 以防 OOM。
+    /// </remarks>
+    private static void ValidateFrameHeader(Opcode opcode, Fin fin, Rsv rsv1, Rsv rsv2, Rsv rsv3,
+        Mask mask, long len, int maxFrameLength)
+    {
+        if (maxFrameLength > 0 && len > maxFrameLength)
+            throw new WebSocketException(CloseStatusCode.TooBig, $"帧长度 {len} 超过上限 {maxFrameLength}");
+
         bool isControl = opcode is Opcode.Close or Opcode.Ping or Opcode.Pong;
         if (isControl)
         {
@@ -149,24 +189,23 @@ internal sealed class WebSocketFrame
                 throw new WebSocketException(CloseStatusCode.ProtocolError, "控制帧不允许分片");
         }
 
-        // 上限校验必须早于 new byte[len]：否则 len 很大时会抛 OutOfMemory/Overflow
-        if (maxFrameLength > 0 && len > maxFrameLength)
-            throw new WebSocketException(CloseStatusCode.TooBig, $"帧长度 {len} 超过上限 {maxFrameLength}");
-
         // 放在长度校验之后，避免超长畸形帧被提前判成 1002 而丢失 1009 语义（P1-3）
-        if (rsv2 != Rsv.Off || rsv3 != Rsv.Off || mask == Mask.On)
+        if (rsv2 != Rsv.Off || rsv3 != Rsv.Off || mask == Mask.On || (isControl && rsv1 == Rsv.On))
             throw new WebSocketException(CloseStatusCode.ProtocolError,
-                "非法帧头：RSV2/RSV3 必须为 0，服务端帧不允许掩码");
-
-        byte[] payload = new byte[len];
-        if (len > 0) await ReadExactAsync(stream, payload, payload.Length, ct).ConfigureAwait(false);
-        return (opcode, fin == Fin.Final, rsv1 == Rsv.On, payload);
+                "非法帧头：RSV2/RSV3 必须为 0，服务端帧不允许掩码，控制帧 RSV1 必须为 0");
     }
 
+    /// <summary>精确读满 count 字节，读不到足够字节即抛 IOException。</summary>
+    /// <param name="stream">输入流。</param>
+    /// <param name="buf">目标缓冲。</param>
+    /// <param name="count">需要读取的字节数。</param>
+    /// <param name="ct">取消令牌。</param>
+    /// <remarks>
+    /// 分支：预读缓冲命中时走同步 fast path，避开 Task&lt;int&gt; 分配与 async 状态机；
+    /// 缓冲不足时把剩余字节交给 ReadRestAsync 异步补齐。
+    /// </remarks>
     private static async Task ReadExactAsync(Stream stream, byte[] buf, int count, CancellationToken ct)
     {
-        // 同步 fast path：预读缓冲命中时直接拷贝，完全避开 Task<int> 分配与 async 状态机。
-        // 只有缓冲耗尽、需要底层 IO 时才进入下面的异步循环。
         if (stream is BufferedReadStream buffered)
         {
             int syncOff = 0;
@@ -178,8 +217,7 @@ internal sealed class WebSocketFrame
                 syncOff += sn;
             }
             if (syncOff == count) return;
-            // 未读满：把剩余部分交给异步循环，buf 前缀已写入，off 从 syncOff 继续
-            // 用局部函数承载剩余读取，避免为「已同步完成」的分支单独分配状态机
+            // 未读满：buf 前缀已写入，off 从 syncOff 继续
             await ReadRestAsync(buffered, buf, syncOff, count, ct).ConfigureAwait(false);
             return;
         }
@@ -187,16 +225,25 @@ internal sealed class WebSocketFrame
         int off = 0;
         while (off < count)
         {
+            ct.ThrowIfCancellationRequested();
             int n = await stream.ReadAsync(buf, off, count - off, ct).ConfigureAwait(false);
             if (n == 0) throw new IOException("读取 WebSocket 数据时连接被关闭");
             off += n;
         }
     }
 
+    /// <summary>从 off 开始异步补齐剩余字节。</summary>
+    /// <param name="stream">输入流。</param>
+    /// <param name="buf">目标缓冲。</param>
+    /// <param name="off">已读取的起始偏移。</param>
+    /// <param name="count">目标总字节数。</param>
+    /// <param name="ct">取消令牌。</param>
+    /// <remarks>业务规则：每轮先检查取消，避免 net472 上 ReadAsync 不响应 ct 时仍继续发起读。</remarks>
     private static async Task ReadRestAsync(Stream stream, byte[] buf, int off, int count, CancellationToken ct)
     {
         while (off < count)
         {
+            ct.ThrowIfCancellationRequested();
             int n = await stream.ReadAsync(buf, off, count - off, ct).ConfigureAwait(false);
             if (n == 0) throw new IOException("读取 WebSocket 数据时连接被关闭");
             off += n;

@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+  </PropertyGroup>
+  <!-- 零第三方依赖的协议自测程序，直接引用主库的 netstandard2.0 目标 -->
+  <ItemGroup>
+    <ProjectReference Include="..\..\TlsWebSocket.csproj" />
+  </ItemGroup>
+</Project>

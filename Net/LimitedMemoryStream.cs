@@ -47,4 +47,13 @@ internal sealed class LimitedMemoryStream : Stream
     public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
     public override void SetLength(long value) => throw new NotSupportedException();
+
+    /// <summary>释放内部缓冲流，遵循 Stream 的释放约定。</summary>
+    /// <param name="disposing">true 表示由 Dispose() 显式调用；false 表示终结器路径。</param>
+    /// <remarks>业务规则：本类仅包装一个 MemoryStream，没有非托管资源，只在显式释放路径释放 _inner。</remarks>
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) _inner.Dispose();
+        base.Dispose(disposing);
+    }
 }
